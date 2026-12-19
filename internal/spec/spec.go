@@ -239,6 +239,12 @@ func PinRef(project, service, imageID string) string {
 // ContainerName is the Docker name of a service container.
 func ContainerName(project, service string) string { return project + "-" + service }
 
+// UpstreamAlias is the DNS name on the proxy network shared by every
+// running release of a proxied service.
+func UpstreamAlias(project, service string) string {
+	return "d2d-upstream-" + project + "-" + service
+}
+
 // ParsePort parses compose short port syntax:
 // "80", "8080:80", "127.0.0.1:8080:80", "8080:80/udp", "8000-8001:8000-8001".
 func ParsePort(s string) ([]Port, error) {

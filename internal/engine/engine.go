@@ -313,10 +313,14 @@ func (e *Engine) createContainer(ctx context.Context, project, name string, s sp
 	}
 	if len(s.Domains) > 0 && !oneOff {
 		labels["caddy"] = strings.Join(s.Domains, ", ")
-		labels["caddy.reverse_proxy"] = "{{upstreams " + s.ProxyPort + "}}"
-		// retry on another upstream while one is being replaced
+		// The upstream is a DNS alias that every release of the service
+		// shares on the proxy network. The proxy config is therefore the
+		// same before, during and after a release, so Caddy never reloads
+		// for one; each new connection resolves the alias, and Go's dialer
+		// moves on to the next address when one refuses.
+		labels["caddy.reverse_proxy"] = spec.UpstreamAlias(project, s.Name) + ":" + s.ProxyPort
+		// keep retrying while a release is being swapped
 		labels["caddy.reverse_proxy.lb_try_duration"] = "5s"
-		labels["caddy.reverse_proxy.fail_duration"] = "10s"
 	}
 	env := make([]string, 0, len(s.Env))
 	for k, v := range s.Env {
@@ -367,7 +371,7 @@ func (e *Engine) createContainer(ctx context.Context, project, name string, s sp
 		endpoints[n] = &network.EndpointSettings{Aliases: []string{s.Name}}
 	}
 	if len(s.Domains) > 0 && !oneOff {
-		endpoints[spec.ProxyNetwork] = &network.EndpointSettings{}
+		endpoints[spec.ProxyNetwork] = &network.EndpointSettings{Aliases: []string{spec.UpstreamAlias(project, s.Name)}}
 	}
 	resp, err := e.cli.ContainerCreate(ctx, cfg, host, &network.NetworkingConfig{EndpointsConfig: endpoints}, nil, name)
 	if err != nil {
