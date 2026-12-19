@@ -43,3 +43,7 @@ brews:
     license: "MIT"
     test: |
       system "#{bin}/d2d", "--version"
+
+release:
+  # lets a failed release job be re-run after its files were uploaded
+  replace_existing_artifacts: true
