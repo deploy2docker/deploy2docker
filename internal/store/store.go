@@ -88,6 +88,8 @@ type Approval struct {
 	ApprovedBy string    `json:"approved_by"`
 	At         time.Time `json:"at"`
 	AllowDeny  bool      `json:"allow_denied,omitempty"`
+	// Via is how the approval was given: "terminal" or "mcp-client".
+	Via string `json:"via,omitempty"`
 }
 
 // Approve stores an approval.
