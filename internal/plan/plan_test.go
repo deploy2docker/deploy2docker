@@ -199,3 +199,50 @@ func TestUploadsArePartOfThePlanID(t *testing.T) {
 		t.Error("Add must recompute the id")
 	}
 }
+
+const withDomain = `
+name: app
+services:
+  web:
+    image: nginx:1
+    x-d2d: {domain: app.example.com, port: 80}
+`
+
+func TestProxySetupPlannedOnce(t *testing.T) {
+	p := load(t, withDomain)
+	pl := Compute(p, State{Services: map[string]engine.Observed{}}, "h", Options{})
+	if got := kinds(pl); !strings.HasPrefix(got, "setup_proxy:d2d-proxy ") {
+		t.Fatalf("got %s", got)
+	}
+	st := running(p)
+	st.Proxy = true
+	if pl := Compute(p, st, "h", Options{}); !pl.Empty() {
+		t.Fatalf("expected empty plan with proxy running, got %s", kinds(pl))
+	}
+	st.Proxy = false
+	if got := kinds(Compute(p, st, "h", Options{})); got != "setup_proxy:d2d-proxy" {
+		t.Fatalf("proxy gone: got %s", got)
+	}
+	if pl := Compute(load(t, base), State{Services: map[string]engine.Observed{}}, "h", Options{}); strings.Contains(kinds(pl), "setup_proxy") {
+		t.Fatal("setup_proxy planned without any domains")
+	}
+}
+
+func TestDomainChangeIsConfigChange(t *testing.T) {
+	p := load(t, withDomain)
+	st := running(p)
+	st.Proxy = true
+	p2 := load(t, strings.Replace(withDomain, "app.example.com", "new.example.com", 1))
+	if got := kinds(Compute(p2, st, "h", Options{})); got != "change_config:web" {
+		t.Fatalf("got %s", got)
+	}
+}
+
+func TestProxyIsPartOfStateHash(t *testing.T) {
+	a := State{Services: map[string]engine.Observed{}}
+	b := a
+	b.Proxy = true
+	if a.Hash() == b.Hash() {
+		t.Fatal("proxy state not hashed")
+	}
+}

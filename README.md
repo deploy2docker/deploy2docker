@@ -19,6 +19,7 @@ It also takes care of the parts of shipping that usually need extra tools:
 - **No registry needed.** An image you built locally is uploaded to the server over the same SSH connection. Rebuild under the same tag (`myapp:dev`) and the next plan picks it up. The local image ID is part of the plan, so an image rebuilt after review needs a new plan.
 - **Private registries.** When the server pulls, it uses your own `docker login` (from `~/.docker/config.json` and credential helpers).
 - **Healthchecks.** A compose `healthcheck` decides when a new release is up. If it turns unhealthy, the previous container is put back.
+- **HTTPS domains with zero downtime.** Add `x-d2d: {domain: app.example.com}` to a service and d2d sets up a shared [Caddy](https://caddyserver.com) proxy with automatic Let's Encrypt certificates. Releases of a proxied service overlap: the new container takes traffic before the old one stops.
 - **Exact rollbacks.** The image each release ran is pinned on the server, so rollback returns to the same bytes even if the tag has moved.
 
 ## Install
@@ -109,6 +110,7 @@ needs_approval:  # a person runs: d2d approve PLAN_ID
   - remove_service
   - run_command
   - restore_snapshot
+  - setup_proxy
 deny:            # refused; over MCP even an approval cannot override
   - remove_volume
 
@@ -116,6 +118,10 @@ snapshot_before:
   volumes: [pgdata]        # compose volume names, or ["*"] for all
   on: [change_config, remove_service, run_command, restore_snapshot]
   keep: 10                 # snapshots kept per volume (0 keeps all)
+
+proxy:                     # used when a service sets x-d2d.domain
+  email: ops@example.com   # Let's Encrypt expiry notices (optional)
+  # image: lucaslorentz/caddy-docker-proxy:2.13-alpine
 ```
 
 Rules:
@@ -124,7 +130,7 @@ Rules:
 - A plan's decision is its strictest action. One denied action blocks the whole plan.
 - Without a policy file, the defaults above apply, with `volumes: ["*"]`.
 
-Action kinds: `create_network`, `create_volume`, `add_service`, `update_image` (only the image changed, or a local image was rebuilt), `change_env` (only environment changed), `change_config` (anything else), `remove_service`, `remove_volume`, `run_command`, `restart`, `rollback`, `restore_snapshot`.
+Action kinds: `create_network`, `create_volume`, `add_service`, `update_image` (only the image changed, or a local image was rebuilt), `change_env` (only environment changed), `change_config` (anything else), `remove_service`, `remove_volume`, `run_command`, `restart`, `rollback`, `restore_snapshot`, `setup_proxy` (start the shared HTTPS proxy on ports 80 and 443).
 
 ## How it works
 
@@ -135,9 +141,26 @@ Action kinds: `create_network`, `create_volume`, `add_service`, `update_image` (
 - **Drift check.** A plan records a fingerprint of the containers, volumes and networks it saw. `apply` refuses if that changed, and a plan can run only once.
 - **Safe replace.** The old container is renamed and stopped, and the new one started. With a healthcheck, d2d waits until it is healthy; without one, it watches it for `--startup-wait` (3s). If it fails, it is removed and the old one comes back.
 
+## Domains and HTTPS
+
+```yaml
+services:
+  web:
+    image: ghcr.io/example/blog:1.4.2
+    expose: ["3000"]
+    x-d2d:
+      domain: [blog.example.com, www.blog.example.com]
+      port: 3000      # optional: defaults to the first `expose` or `ports` entry
+```
+
+- The first plan that needs it includes `setup_proxy`, which starts one `d2d-proxy` container ([caddy-docker-proxy](https://github.com/lucaslorentz/caddy-docker-proxy)) on ports 80 and 443, shared by every project on the server. Point the domain's DNS at the server and Caddy gets the certificate on the first request.
+- Proxied services join the `d2d-proxy` network; they do not need published `ports`.
+- **Zero-downtime releases.** For a proxied service with no published host ports, the new container starts as `<name>-d2d-next` next to the old one. Once it is up (healthy, if it has a healthcheck), the proxy routes to both, then the old one is stopped gracefully and the new one takes its name. If the new one fails, it is removed and the old one never stopped serving. Services with published host ports use the stop-then-start replace, because two containers cannot bind the same port.
+- The proxy reads container labels through a read-only mount of the Docker socket. That is how caddy-docker-proxy works; the proxy is the only container d2d gives socket access to.
+
 ## Compose support
 
-Supported per service: `image`, `command`, `entrypoint`, `environment` (list or map), `ports` (short syntax, ranges, host IP, protocol), `volumes` (named volumes and absolute host paths), `networks`, `restart`, `labels`, `healthcheck`. `${VAR}`, `${VAR:-default}` and `${VAR:?error}` are expanded from your shell environment.
+Supported per service: `image`, `command`, `entrypoint`, `environment` (list or map), `ports` (short syntax, ranges, host IP, protocol), `volumes` (named volumes and absolute host paths), `networks`, `restart`, `labels`, `healthcheck`, `expose`, and the `x-d2d` extension (see above). `${VAR}`, `${VAR:-default}` and `${VAR:?error}` are expanded from your shell environment.
 
 Rejected with an error, because ignoring them would change behaviour: `build` (build in CI and push), `deploy`, `secrets`, `configs`, `extends`, relative bind mounts. Ignored with a warning: `depends_on`, `container_name`, `logging`.
 
@@ -147,7 +170,8 @@ Rejected with an error, because ignoring them would change behaviour: `build` (b
 - Snapshots are crash-consistent copies on the same disk. They protect against an agent's mistake, not against losing the server. Keep real backups.
 - The guarantees hold for an agent that reaches the server only through `d2d mcp`. An agent that also has a shell with your SSH key, or write access to `.d2d/`, can bypass any tool. `d2d approve` refuses to run without a terminal, which stops scripted approvals, but it is not a sandbox.
 - `.d2d/plans` holds full plans including environment values (mode 0600, and `.d2d/` is git-ignored). Audit entries and everything shown to agents are redacted.
-- One host per command, no rolling deploys across several servers yet, and a short gap while the old container stops and the new one starts.
+- One host per command, no rolling deploys across several servers yet, and a short gap while the old container stops and the new one starts for services that publish host ports (proxied services overlap instead).
+- When caddy-docker-proxy reloads its config, a rare request can be refused (about 1 in a few thousand during a reload in our tests).
 
 ## Development
 
@@ -155,6 +179,7 @@ Rejected with an error, because ignoring them would change behaviour: `build` (b
 go test ./...                                   # unit tests
 D2D_E2E=1 go test ./internal/... -run 'TestAgentFlow|TestShipFromLaptop' -v   # end-to-end against local Docker
 # add D2D_E2E_REMOTE=tcp://localhost:2375 (a second daemon) to also test image upload
+D2D_E2E=1 D2D_E2E_PROXY=1 go test ./internal/deploy -run TestProxyZeroDowntime -v  # needs ports 80 and 443
 ```
 
 ## License

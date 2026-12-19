@@ -42,6 +42,28 @@ type Service struct {
 	Restart    string            `json:"restart,omitempty"`
 	Labels     map[string]string `json:"labels,omitempty"`
 	Health     *Health           `json:"health,omitempty"`
+	// Domains are served by the shared Caddy proxy, forwarding to ProxyPort.
+	Domains   []string `json:"domains,omitempty"`
+	ProxyPort string   `json:"proxy_port,omitempty"`
+}
+
+// Proxy names shared by every project on a server.
+const (
+	ProxyContainer    = "d2d-proxy"
+	ProxyNetwork      = "d2d-proxy"
+	ProxyVolume       = "d2d-proxy-data"
+	LabelProxy        = "d2d.proxy"
+	DefaultProxyImage = "lucaslorentz/caddy-docker-proxy:2.13-alpine"
+)
+
+// HostPorts reports whether any port is published on the host.
+func (s Service) HostPorts() bool {
+	for _, p := range s.Ports {
+		if p.Host != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // Health is a container healthcheck. A Test of ["NONE"] disables the
@@ -99,6 +121,9 @@ func (s Service) normalized() Service {
 	if len(s.Entrypoint) == 0 {
 		s.Entrypoint = nil
 	}
+	if len(s.Domains) == 0 {
+		s.Domains = nil
+	}
 	return s
 }
 
@@ -138,6 +163,9 @@ func (s Service) Diff(o Service) []string {
 	}
 	if !reflect.DeepEqual(a.Health, b.Health) {
 		out = append(out, "healthcheck")
+	}
+	if !reflect.DeepEqual(a.Domains, b.Domains) || a.ProxyPort != b.ProxyPort {
+		out = append(out, "domains")
 	}
 	return out
 }

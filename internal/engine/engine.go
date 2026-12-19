@@ -45,6 +45,9 @@ type Engine struct {
 	// StartupWait is how long a new container must stay up before the old
 	// one is removed. Containers with a healthcheck wait until healthy instead.
 	StartupWait time.Duration
+	// ProxyGrace is how long a new proxied container runs next to the old
+	// one before the old one is stopped.
+	ProxyGrace time.Duration
 	// Auth returns the encoded registry credentials for an image, or "".
 	Auth func(ctx context.Context, image string) (string, error)
 	// preloaded holds image refs uploaded in this session, so they are not
@@ -61,7 +64,7 @@ type ConnectOptions struct {
 // Connect opens a Docker client. host is "local", a unix:// or tcp:// Docker
 // host, or an SSH address (ssh://user@host, user@host).
 func Connect(host string, o ConnectOptions) (*Engine, error) {
-	e := &Engine{Host: host, Log: io.Discard, HelperImage: DefaultHelperImage, StartupWait: 3 * time.Second}
+	e := &Engine{Host: host, Log: io.Discard, HelperImage: DefaultHelperImage, StartupWait: 3 * time.Second, ProxyGrace: 3 * time.Second}
 	var opts []client.Opt
 	switch {
 	case host == "" || host == "local":
@@ -308,6 +311,13 @@ func (e *Engine) createContainer(ctx context.Context, project, name string, s sp
 			labels[spec.LabelPreviousPin] = previousPin
 		}
 	}
+	if len(s.Domains) > 0 && !oneOff {
+		labels["caddy"] = strings.Join(s.Domains, ", ")
+		labels["caddy.reverse_proxy"] = "{{upstreams " + s.ProxyPort + "}}"
+		// retry on another upstream while one is being replaced
+		labels["caddy.reverse_proxy.lb_try_duration"] = "5s"
+		labels["caddy.reverse_proxy.fail_duration"] = "10s"
+	}
 	env := make([]string, 0, len(s.Env))
 	for k, v := range s.Env {
 		env = append(env, k+"="+v)
@@ -356,6 +366,9 @@ func (e *Engine) createContainer(ctx context.Context, project, name string, s sp
 	for _, n := range s.Networks {
 		endpoints[n] = &network.EndpointSettings{Aliases: []string{s.Name}}
 	}
+	if len(s.Domains) > 0 && !oneOff {
+		endpoints[spec.ProxyNetwork] = &network.EndpointSettings{}
+	}
 	resp, err := e.cli.ContainerCreate(ctx, cfg, host, &network.NetworkingConfig{EndpointsConfig: endpoints}, nil, name)
 	if err != nil {
 		return "", err
@@ -383,6 +396,9 @@ func (e *Engine) Deploy(ctx context.Context, project string, s spec.Service, old
 	var previous *spec.Service
 	previousPin := ""
 	pin := e.pin(ctx, project, s.Name, s.Image)
+	if old != nil && len(s.Domains) > 0 && !s.HostPorts() && !old.Spec.HostPorts() {
+		return e.deployOverlap(ctx, project, s, old, pin)
+	}
 	oldName := name + "-d2d-old"
 	if old != nil {
 		prev := old.Spec
@@ -931,4 +947,126 @@ func (e *Engine) MarkPreloaded(ref string) {
 		e.preloaded = map[string]bool{}
 	}
 	e.preloaded[ref] = true
+}
+
+// deployOverlap replaces a proxied service without downtime: the new
+// container starts next to the old one and joins the proxy's upstreams;
+// the old one is stopped only after the new one is up (healthy).
+func (e *Engine) deployOverlap(ctx context.Context, project string, s spec.Service, old *Observed, pin string) error {
+	name := spec.ContainerName(project, s.Name)
+	next := name + "-d2d-next"
+	_ = e.cli.ContainerRemove(ctx, next, container.RemoveOptions{Force: true})
+	prev := old.Spec
+	id, err := e.createContainer(ctx, project, next, s, &prev, pin, old.Pin, nil, false)
+	if err != nil {
+		return fmt.Errorf("create %s: %w", next, err)
+	}
+	fail := func(err error) error {
+		_ = e.cli.ContainerRemove(context.WithoutCancel(ctx), id, container.RemoveOptions{Force: true})
+		e.logf("  new %s failed; the current release keeps serving", s.Name)
+		return err
+	}
+	if err := e.cli.ContainerStart(ctx, id, container.StartOptions{}); err != nil {
+		return fail(fmt.Errorf("start %s: %w", next, err))
+	}
+	if err := e.checkStaysUp(ctx, id); err != nil {
+		return fail(fmt.Errorf("%s did not stay up: %w", next, err))
+	}
+	// give the proxy time to add the new upstream
+	if err := sleepCtx(ctx, e.ProxyGrace); err != nil {
+		return fail(err)
+	}
+	// Stop the old one gracefully: it finishes in-flight requests, and new
+	// connections to it are refused, which the proxy retries on the new
+	// upstream (lb_try_duration). Detaching it from the network instead
+	// would cut in-flight requests.
+	timeout := 30
+	if err := e.cli.ContainerStop(ctx, old.ContainerID, container.StopOptions{Timeout: &timeout}); err != nil {
+		return fail(fmt.Errorf("stop old container: %w", err))
+	}
+	if err := e.cli.ContainerRemove(ctx, old.ContainerID, container.RemoveOptions{}); err != nil {
+		e.logf("  warning: could not remove old container: %v", err)
+	}
+	if err := e.cli.ContainerRename(ctx, id, name); err != nil {
+		return fmt.Errorf("rename %s to %s: %w", next, name, err)
+	}
+	e.prunePins(ctx, project, s.Name, pin, old.Pin)
+	return nil
+}
+
+// ProxyRunning reports whether the shared proxy container is running.
+func (e *Engine) ProxyRunning(ctx context.Context) (bool, error) {
+	info, err := e.cli.ContainerInspect(ctx, spec.ProxyContainer)
+	if client.IsErrNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return info.State != nil && info.State.Running, nil
+}
+
+// SetupProxy creates (or starts) the shared Caddy proxy: caddy-docker-proxy
+// on ports 80 and 443, watching containers on the d2d-proxy network.
+func (e *Engine) SetupProxy(ctx context.Context, img, email string) error {
+	if img == "" {
+		img = spec.DefaultProxyImage
+	}
+	if _, err := e.cli.NetworkInspect(ctx, spec.ProxyNetwork, network.InspectOptions{}); err != nil {
+		if _, err := e.cli.NetworkCreate(ctx, spec.ProxyNetwork, network.CreateOptions{Driver: "bridge", Labels: map[string]string{spec.LabelProxy: "true"}}); err != nil {
+			return fmt.Errorf("create proxy network: %w", err)
+		}
+	}
+	if info, err := e.cli.ContainerInspect(ctx, spec.ProxyContainer); err == nil {
+		if info.State != nil && info.State.Running {
+			return nil
+		}
+		return e.cli.ContainerStart(ctx, spec.ProxyContainer, container.StartOptions{})
+	}
+	if err := e.Pull(ctx, img); err != nil {
+		return err
+	}
+	if ok, err := e.VolumeExists(ctx, spec.ProxyVolume); err == nil && !ok {
+		if _, err := e.cli.VolumeCreate(ctx, volume.CreateOptions{Name: spec.ProxyVolume, Labels: map[string]string{spec.LabelProxy: "true"}}); err != nil {
+			return err
+		}
+	}
+	labels := map[string]string{spec.LabelProxy: "true"}
+	if email != "" {
+		labels["caddy.email"] = email
+	}
+	ports := nat.PortMap{
+		"80/tcp":  {{HostPort: "80"}},
+		"443/tcp": {{HostPort: "443"}},
+		"443/udp": {{HostPort: "443"}},
+	}
+	resp, err := e.cli.ContainerCreate(ctx, &container.Config{
+		Image:        img,
+		Env:          []string{"CADDY_INGRESS_NETWORKS=" + spec.ProxyNetwork},
+		Labels:       labels,
+		ExposedPorts: nat.PortSet{"80/tcp": {}, "443/tcp": {}, "443/udp": {}},
+	}, &container.HostConfig{
+		PortBindings:  ports,
+		RestartPolicy: container.RestartPolicy{Name: container.RestartPolicyUnlessStopped},
+		Mounts: []mount.Mount{
+			{Type: mount.TypeBind, Source: "/var/run/docker.sock", Target: "/var/run/docker.sock", ReadOnly: true},
+			{Type: mount.TypeVolume, Source: spec.ProxyVolume, Target: "/data"},
+		},
+	}, &network.NetworkingConfig{EndpointsConfig: map[string]*network.EndpointSettings{spec.ProxyNetwork: {}}}, nil, spec.ProxyContainer)
+	if err != nil {
+		return fmt.Errorf("create proxy: %w", err)
+	}
+	if err := e.cli.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
+		return fmt.Errorf("start proxy (are ports 80 and 443 free?): %w", err)
+	}
+	return nil
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	select {
+	case <-time.After(d):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }

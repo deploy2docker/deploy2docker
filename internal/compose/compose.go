@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -55,6 +56,69 @@ type rawService struct {
 	Restart     string     `yaml:"restart"`
 	Labels      listOrMap  `yaml:"labels"`
 	Healthcheck *rawHealth `yaml:"healthcheck"`
+	Expose      nameOrList `yaml:"expose"`
+	D2D         *rawD2D    `yaml:"x-d2d"`
+}
+
+// rawD2D holds deploy2docker's own settings for a service.
+type rawD2D struct {
+	Domain nameOrList `yaml:"domain"`
+	Port   int        `yaml:"port"`
+}
+
+// nameOrList accepts a string or a list of strings.
+type nameOrList []string
+
+func (l *nameOrList) UnmarshalYAML(n *yaml.Node) error {
+	switch n.Kind {
+	case yaml.ScalarNode:
+		*l = []string{n.Value}
+		return nil
+	case yaml.SequenceNode:
+		var s []string
+		if err := n.Decode(&s); err != nil {
+			return err
+		}
+		*l = s
+		return nil
+	}
+	return fmt.Errorf("line %d: expected a string or a list", n.Line)
+}
+
+var domainRe = regexp.MustCompile(`^(https?://)?(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*(:[0-9]+)?$`)
+
+func applyD2D(s *spec.Service, x *rawD2D, expose []string) error {
+	if x == nil || len(x.Domain) == 0 {
+		if x != nil && x.Port != 0 {
+			return fmt.Errorf("x-d2d.port needs x-d2d.domain")
+		}
+		return nil
+	}
+	for _, d := range x.Domain {
+		d = strings.ToLower(strings.TrimSpace(d))
+		if !domainRe.MatchString(d) {
+			return fmt.Errorf("x-d2d.domain %q is not a valid host name", d)
+		}
+		s.Domains = append(s.Domains, d)
+	}
+	sort.Strings(s.Domains)
+	switch {
+	case x.Port > 0 && x.Port <= 65535:
+		s.ProxyPort = strconv.Itoa(x.Port)
+	case x.Port != 0:
+		return fmt.Errorf("x-d2d.port %d is not a valid port", x.Port)
+	case len(expose) > 0:
+		port := strings.SplitN(expose[0], "/", 2)[0]
+		if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+			return fmt.Errorf("expose %q is not a valid port", expose[0])
+		}
+		s.ProxyPort = port
+	case len(s.Ports) > 0:
+		s.ProxyPort = s.Ports[0].Container
+	default:
+		return fmt.Errorf("x-d2d.port is required: the container port to send traffic to")
+	}
+	return nil
 }
 
 type rawHealth struct {
@@ -281,6 +345,9 @@ func toSpec(project, name string, rs rawService, declaredVolumes map[string]bool
 			m.Source = spec.VolumeName(project, m.Source)
 		}
 		s.Mounts = append(s.Mounts, m)
+	}
+	if err := applyD2D(&s, rs.D2D, rs.Expose); err != nil {
+		return s, err
 	}
 	nets := []string(rs.Networks)
 	if len(nets) == 0 {

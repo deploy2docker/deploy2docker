@@ -3,6 +3,7 @@ package deploy
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -207,5 +208,121 @@ func cleanupProject(host, project string) {
 	nets, _ := dockerOn(host, "network", "ls", "-q", "--filter", "label=d2d.project="+project).Output()
 	for _, n := range strings.Fields(string(nets)) {
 		_ = dockerOn(host, "network", "rm", n).Run()
+	}
+}
+
+// TestProxyZeroDowntime serves a service through the shared Caddy proxy and
+// replaces it twice while requests keep flowing. Needs ports 80 and 443
+// free on the local Docker host: set D2D_E2E=1 and D2D_E2E_PROXY=1.
+func TestProxyZeroDowntime(t *testing.T) {
+	if os.Getenv("D2D_E2E") == "" || os.Getenv("D2D_E2E_PROXY") == "" {
+		t.Skip("set D2D_E2E=1 and D2D_E2E_PROXY=1 (uses ports 80 and 443)")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+	defer cancel()
+	project := fmt.Sprintf("d2dzd%d", time.Now().UnixNano()%1_000_000)
+	host := project + ".localhost"
+	dir := t.TempDir()
+	writeCompose := func(img string) {
+		src := fmt.Sprintf(`name: %s
+services:
+  web:
+    image: %s
+    x-d2d:
+      domain: http://%s
+      port: 80
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost/"]
+      interval: 1s
+      retries: 3
+`, project, img, host)
+		if err := os.WriteFile(filepath.Join(dir, "compose.yaml"), []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pol := "auto: [setup_proxy, create_network, add_service, update_image]\n"
+	if err := os.WriteFile(filepath.Join(dir, "d2d-policy.yaml"), []byte(pol), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hadProxy := exec.Command("docker", "inspect", "d2d-proxy").Run() == nil
+	t.Cleanup(func() {
+		cleanupProject("local", project)
+		if !hadProxy {
+			_ = exec.Command("docker", "rm", "-f", "d2d-proxy").Run()
+		}
+	})
+	apply := func() {
+		t.Helper()
+		s, err := Open(ctx, Config{Dir: dir, Host: "local"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		p, err := s.Plan(ctx, plan.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Apply(ctx, p.Plan.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	get := func() error {
+		req, _ := http.NewRequestWithContext(ctx, "GET", "http://127.0.0.1/", nil)
+		req.Host = host
+		resp, err := (&http.Client{Timeout: 3 * time.Second}).Do(req)
+		if err != nil {
+			return err
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 200 {
+			return fmt.Errorf("status %d", resp.StatusCode)
+		}
+		return nil
+	}
+
+	writeCompose("nginx:1.27-alpine")
+	apply()
+	deadline := time.Now().Add(30 * time.Second)
+	for get() != nil {
+		if time.Now().After(deadline) {
+			t.Fatal("service never became reachable through the proxy")
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+
+	stop := make(chan struct{})
+	type result struct {
+		ok   int
+		errs []string
+	}
+	done := make(chan result)
+	go func() {
+		var r result
+		for {
+			select {
+			case <-stop:
+				done <- r
+				return
+			default:
+			}
+			if err := get(); err != nil {
+				r.errs = append(r.errs, time.Now().Format("15:04:05.000")+" "+err.Error())
+			} else {
+				r.ok++
+			}
+		}
+	}()
+	writeCompose("nginx:alpine")
+	apply()
+	writeCompose("nginx:1.27-alpine")
+	apply()
+	time.Sleep(2 * time.Second)
+	close(stop)
+	r := <-done
+	t.Logf("%d requests succeeded during two releases, %d failed: %v", r.ok, len(r.errs), r.errs)
+	// caddy-docker-proxy reloads Caddy on every container change, which can
+	// very rarely refuse a single connection; anything more is a d2d bug.
+	if len(r.errs) > 2 || r.ok < 100 {
+		t.Fatalf("too many failed requests during the releases")
 	}
 }

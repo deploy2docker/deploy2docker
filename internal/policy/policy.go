@@ -48,6 +48,14 @@ type Host struct {
 	Socket string `yaml:"socket"`
 }
 
+// ProxyConfig configures the shared Caddy proxy.
+type ProxyConfig struct {
+	// Email is given to Let's Encrypt for certificate notices.
+	Email string `yaml:"email"`
+	// Image overrides the caddy-docker-proxy image.
+	Image string `yaml:"image"`
+}
+
 // SnapshotRule says which volumes to snapshot before which actions.
 type SnapshotRule struct {
 	Volumes []string    `yaml:"volumes"`
@@ -76,6 +84,7 @@ type Policy struct {
 	NeedsApproval  []plan.Kind     `yaml:"needs_approval"`
 	Deny           []plan.Kind     `yaml:"deny"`
 	SnapshotBefore SnapshotRule    `yaml:"snapshot_before"`
+	Proxy          ProxyConfig     `yaml:"proxy"`
 
 	// Source is the file the policy was loaded from, or "built-in default".
 	Source string `yaml:"-"`
@@ -85,7 +94,7 @@ type Policy struct {
 func Default() *Policy {
 	return &Policy{
 		Auto:          []plan.Kind{plan.CreateNetwork, plan.CreateVolume, plan.UpdateImage, plan.Restart, plan.Rollback},
-		NeedsApproval: []plan.Kind{plan.AddService, plan.ChangeEnv, plan.ChangeConfig, plan.RemoveService, plan.RunCommand, plan.RestoreSnapshot},
+		NeedsApproval: []plan.Kind{plan.AddService, plan.ChangeEnv, plan.ChangeConfig, plan.RemoveService, plan.RunCommand, plan.RestoreSnapshot, plan.SetupProxy},
 		Deny:          []plan.Kind{plan.RemoveVolume},
 		SnapshotBefore: SnapshotRule{
 			Volumes: []string{"*"},

@@ -156,3 +156,64 @@ func TestHealthcheck(t *testing.T) {
 		}
 	}
 }
+
+func TestDomains(t *testing.T) {
+	src := `services:
+  web:
+    image: x
+    expose: ["8080"]
+    x-d2d:
+      domain: [App.Example.com, www.example.com]
+  api:
+    image: x
+    ports: ["3000"]
+    x-d2d:
+      domain: api.example.com
+  plain:
+    image: x
+`
+	p, err := Parse([]byte(src), "p", env(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	by := map[string]spec.Service{}
+	for _, s := range p.Services {
+		by[s.Name] = s
+	}
+	if got := strings.Join(by["api"].Domains, ","); got != "api.example.com" || by["api"].ProxyPort != "3000" {
+		t.Errorf("api: domains %q port %q", got, by["api"].ProxyPort)
+	}
+	if len(by["plain"].Domains) != 0 || by["plain"].ProxyPort != "" {
+		t.Errorf("plain service got proxy settings: %+v", by["plain"])
+	}
+	if got := strings.Join(by["web"].Domains, ","); got != "app.example.com,www.example.com" || by["web"].ProxyPort != "8080" {
+		t.Errorf("web: domains %q port %q", got, by["web"].ProxyPort)
+	}
+}
+
+func TestDomainsExplicitPort(t *testing.T) {
+	src := "services:\n  a:\n    image: x\n    x-d2d:\n      domain: [B.example.com, a.example.com]\n      port: 8080\n"
+	p, err := Parse([]byte(src), "p", env(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := p.Services[0]
+	if strings.Join(s.Domains, ",") != "a.example.com,b.example.com" || s.ProxyPort != "8080" {
+		t.Errorf("got domains %v port %q", s.Domains, s.ProxyPort)
+	}
+}
+
+func TestDomainErrors(t *testing.T) {
+	cases := map[string]string{
+		"no port":     "services:\n  a:\n    image: x\n    x-d2d: {domain: a.example.com}\n",
+		"bad domain":  "services:\n  a:\n    image: x\n    x-d2d: {domain: \"a b.com\", port: 80}\n",
+		"bad port":    "services:\n  a:\n    image: x\n    x-d2d: {domain: a.com, port: 70000}\n",
+		"port only":   "services:\n  a:\n    image: x\n    x-d2d: {port: 80}\n",
+		"domain type": "services:\n  a:\n    image: x\n    x-d2d: {domain: {a: b}, port: 80}\n",
+	}
+	for name, src := range cases {
+		if _, err := Parse([]byte(src), "p", env(nil)); err == nil {
+			t.Errorf("%s: expected an error", name)
+		}
+	}
+}
