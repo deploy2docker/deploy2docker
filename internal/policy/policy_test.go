@@ -136,3 +136,13 @@ func TestApproveInClientIsOptIn(t *testing.T) {
 		t.Fatal("unknown mcp key accepted")
 	}
 }
+
+func TestProxyPorts(t *testing.T) {
+	p, err := Parse([]byte("proxy: {http_port: 8080, https_port: 8443}\n"))
+	if err != nil || p.Proxy.HTTPPort != 8080 || p.Proxy.HTTPSPort != 8443 {
+		t.Fatalf("parse: %v %+v", err, p)
+	}
+	if _, err := Parse([]byte("proxy: {https_port: 70000}\n")); err == nil {
+		t.Fatal("out-of-range port accepted")
+	}
+}

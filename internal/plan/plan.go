@@ -120,7 +120,7 @@ func Compute(p *compose.Project, st State, host string, o Options) *Plan {
 		for _, s := range p.Services {
 			if len(s.Domains) > 0 {
 				pl.Actions = append(pl.Actions, Action{Kind: SetupProxy, Target: spec.ProxyContainer,
-					Summary: "set up the shared HTTPS proxy (Caddy) on ports 80 and 443"})
+					Summary: "set up the shared HTTPS proxy (Caddy)"})
 				break
 			}
 		}

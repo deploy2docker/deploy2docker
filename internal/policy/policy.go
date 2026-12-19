@@ -54,6 +54,11 @@ type ProxyConfig struct {
 	Email string `yaml:"email"`
 	// Image overrides the caddy-docker-proxy image.
 	Image string `yaml:"image"`
+	// HTTPPort and HTTPSPort are the host ports the proxy publishes (default
+	// 80 and 443). Change them when something else, such as a load
+	// balancer, forwards to the server.
+	HTTPPort  int `yaml:"http_port"`
+	HTTPSPort int `yaml:"https_port"`
 }
 
 // MCPConfig configures the MCP server.
@@ -146,6 +151,11 @@ func Parse(data []byte) (*Policy, error) {
 }
 
 func (p *Policy) validate() error {
+	for _, port := range []int{p.Proxy.HTTPPort, p.Proxy.HTTPSPort} {
+		if port < 0 || port > 65535 {
+			return fmt.Errorf("invalid policy: proxy port %d is out of range", port)
+		}
+	}
 	known := map[plan.Kind]bool{}
 	for _, k := range plan.AllKinds {
 		known[k] = true
