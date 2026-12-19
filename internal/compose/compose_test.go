@@ -112,3 +112,47 @@ func TestInterpolate(t *testing.T) {
 		t.Error("expected error for empty required variable")
 	}
 }
+
+func TestHealthcheck(t *testing.T) {
+	src := `services:
+  a:
+    image: x
+    healthcheck:
+      test: curl -f http://localhost/
+      interval: 5s
+      timeout: 2s
+      start_period: 10s
+      retries: 4
+  b:
+    image: x
+    healthcheck:
+      test: ["CMD", "pg_isready"]
+  c:
+    image: x
+    healthcheck:
+      disable: true
+`
+	p, err := Parse([]byte(src), "p", env(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b, c := p.Services[0].Health, p.Services[1].Health, p.Services[2].Health
+	if a.Test[0] != "CMD-SHELL" || a.Test[1] != "curl -f http://localhost/" || a.Interval.String() != "5s" || a.StartPeriod.String() != "10s" || a.Retries != 4 {
+		t.Errorf("a = %+v", a)
+	}
+	if b.Test[0] != "CMD" || b.Interval != 0 {
+		t.Errorf("b = %+v", b)
+	}
+	if !c.Disabled() {
+		t.Errorf("c = %+v", c)
+	}
+	for _, bad := range []string{
+		"services:\n  a:\n    image: x\n    healthcheck:\n      interval: 5s\n",
+		"services:\n  a:\n    image: x\n    healthcheck:\n      test: [\"curl\"]\n",
+		"services:\n  a:\n    image: x\n    healthcheck:\n      test: x\n      interval: soon\n",
+	} {
+		if _, err := Parse([]byte(bad), "p", env(nil)); err == nil {
+			t.Errorf("expected error for %q", bad)
+		}
+	}
+}

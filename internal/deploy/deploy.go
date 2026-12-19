@@ -18,6 +18,7 @@ import (
 	"github.com/deploy2docker/deploy2docker/internal/engine"
 	"github.com/deploy2docker/deploy2docker/internal/plan"
 	"github.com/deploy2docker/deploy2docker/internal/policy"
+	"github.com/deploy2docker/deploy2docker/internal/registryauth"
 	"github.com/deploy2docker/deploy2docker/internal/spec"
 	"github.com/deploy2docker/deploy2docker/internal/sshconn"
 	"github.com/deploy2docker/deploy2docker/internal/store"
@@ -42,6 +43,7 @@ type Config struct {
 	Actor       string // "cli" or "mcp"
 	Log         io.Writer
 	StartupWait time.Duration // 0 = engine default
+	NoUpload    bool          // never upload images from the local Docker
 }
 
 // Session is an open connection to one project on one host.
@@ -54,6 +56,10 @@ type Session struct {
 	actor   string
 	user    string
 	log     io.Writer
+
+	noUpload   bool
+	local      *engine.Local
+	localTried bool
 }
 
 // Open loads the project and policy and connects to the host.
@@ -102,6 +108,7 @@ func Open(ctx context.Context, c Config) (*Session, error) {
 		return nil, err
 	}
 	eng.Log = c.Log
+	eng.Auth = (&registryauth.Resolver{}).For
 	if c.StartupWait != 0 {
 		eng.StartupWait = c.StartupWait
 	}
@@ -113,11 +120,54 @@ func Open(ctx context.Context, c Config) (*Session, error) {
 	if cu, err := user.Current(); err == nil {
 		u = cu.Username
 	}
-	return &Session{Project: proj, Policy: pol, Store: st, Engine: eng, Host: addr, actor: c.Actor, user: u, log: c.Log}, nil
+	return &Session{Project: proj, Policy: pol, Store: st, Engine: eng, Host: addr, actor: c.Actor, user: u, log: c.Log, noUpload: c.NoUpload}, nil
 }
 
-// Close releases the connection.
-func (s *Session) Close() { s.Engine.Close() }
+// Close releases the connections.
+func (s *Session) Close() {
+	s.Engine.Close()
+	s.local.Close()
+}
+
+func (s *Session) localDocker(ctx context.Context) *engine.Local {
+	if s.noUpload {
+		return nil
+	}
+	if !s.localTried {
+		s.localTried = true
+		// The local daemon may be the deploy target itself; uploading to it
+		// would be a no-op, but connecting twice is harmless.
+		s.local = engine.ConnectLocal(ctx)
+		if s.local != nil {
+			s.local.Auth = s.Engine.Auth
+		}
+	}
+	return s.local
+}
+
+// uploads lists images the plan uses that were built locally and are not
+// on the server in the same version.
+func (s *Session) uploads(ctx context.Context, pl *plan.Plan) []plan.Upload {
+	l := s.localDocker(ctx)
+	if l == nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []plan.Upload
+	for _, a := range pl.Actions {
+		if a.Spec == nil || seen[a.Spec.Image] {
+			continue
+		}
+		ref := a.Spec.Image
+		seen[ref] = true
+		li, ok := l.Image(ctx, ref)
+		if !ok || s.Engine.RemoteImageID(ctx, ref) == li.ID || l.InRegistry(ctx, ref) {
+			continue
+		}
+		out = append(out, plan.Upload{Image: ref, LocalID: li.ID})
+	}
+	return out
+}
 
 func (s *Session) logf(format string, a ...any) { fmt.Fprintf(s.log, format+"\n", a...) }
 
@@ -153,7 +203,10 @@ type Planned struct {
 	Verdict policy.Verdict `json:"verdict"`
 }
 
-func (s *Session) record(pl *plan.Plan, st plan.State) (*Planned, error) {
+func (s *Session) record(ctx context.Context, pl *plan.Plan, st plan.State) (*Planned, error) {
+	if up := s.uploads(ctx, pl); len(up) > 0 {
+		pl.SetUploads(up)
+	}
 	v := s.Policy.Evaluate(pl, st)
 	if !pl.Empty() {
 		if err := s.Store.SavePlan(pl); err != nil {
@@ -170,7 +223,44 @@ func (s *Session) Plan(ctx context.Context, o plan.Options) (*Planned, error) {
 	if err != nil {
 		return nil, err
 	}
-	return s.record(plan.Compute(s.Project, st, s.Host, o), st)
+	pl := plan.Compute(s.Project, st, s.Host, o)
+	s.addRebuilt(ctx, pl, st)
+	return s.record(ctx, pl, st)
+}
+
+// addRebuilt adds an update for services whose spec is unchanged but whose
+// image was rebuilt locally under the same tag (for example myapp:dev).
+func (s *Session) addRebuilt(ctx context.Context, pl *plan.Plan, st plan.State) {
+	l := s.localDocker(ctx)
+	if l == nil {
+		return
+	}
+	touched := map[string]bool{}
+	for _, a := range pl.Actions {
+		touched[a.Service] = true
+	}
+	for _, svc := range s.Project.Services {
+		o, ok := st.Services[svc.Name]
+		if !ok || touched[svc.Name] || o.SpecHash != svc.Hash() || o.ImageID == "" {
+			continue
+		}
+		li, ok := l.Image(ctx, svc.Image)
+		if !ok || li.ID == o.ImageID || l.InRegistry(ctx, svc.Image) {
+			continue
+		}
+		svc := svc
+		pl.Add(plan.Action{Kind: plan.UpdateImage, Service: svc.Name, Spec: &svc,
+			Summary: fmt.Sprintf("update %s: local image %s was rebuilt", svc.Name, svc.Image),
+			Changes: []string{"image id: " + short(o.ImageID) + " -> " + short(li.ID)}})
+	}
+}
+
+func short(id string) string {
+	id = strings.TrimPrefix(id, "sha256:")
+	if len(id) > 12 {
+		return id[:12]
+	}
+	return id
 }
 
 func (s *Session) service(name string) (spec.Service, error) {
@@ -198,7 +288,7 @@ func (s *Session) PlanRun(ctx context.Context, service string, cmd []string) (*P
 	}
 	a := plan.Action{Kind: plan.RunCommand, Service: service, Spec: &svc, Command: cmd,
 		Summary: fmt.Sprintf("run %q in a one-off %s container", strings.Join(cmd, " "), service)}
-	return s.record(plan.NewManual(s.Project.Name, s.Host, st, []plan.Action{a}), st)
+	return s.record(ctx, plan.NewManual(s.Project.Name, s.Host, st, []plan.Action{a}), st)
 }
 
 // PlanRestart plans restarting services (all when none are given).
@@ -215,7 +305,7 @@ func (s *Session) PlanRestart(ctx context.Context, services []string) (*Planned,
 	for _, n := range names {
 		acts = append(acts, plan.Action{Kind: plan.Restart, Service: n, Summary: "restart " + n})
 	}
-	return s.record(plan.NewManual(s.Project.Name, s.Host, st, acts), st)
+	return s.record(ctx, plan.NewManual(s.Project.Name, s.Host, st, acts), st)
 }
 
 // PlanRollback plans putting services back to the spec they ran before
@@ -239,6 +329,11 @@ func (s *Session) PlanRollback(ctx context.Context, services []string) (*Planned
 			continue
 		}
 		prev := *o.Previous
+		// Same tag as now (a rebuilt or re-pushed image): pin the exact
+		// image the old container ran, or the rollback would change nothing.
+		if o.PreviousPin != "" && (prev.Image == o.Spec.Image || strings.HasPrefix(prev.Image, "d2d-keep/")) {
+			prev.Image = o.PreviousPin
+		}
 		a := plan.Action{Kind: plan.Rollback, Service: n, Spec: &prev,
 			Summary: fmt.Sprintf("roll back %s to %s", n, prev.Image)}
 		for _, f := range o.Spec.Diff(prev) {
@@ -255,7 +350,7 @@ func (s *Session) PlanRollback(ctx context.Context, services []string) (*Planned
 	if len(acts) == 0 {
 		return nil, errors.New("nothing to roll back: no service has a previous deploy")
 	}
-	return s.record(plan.NewManual(s.Project.Name, s.Host, st, acts), st)
+	return s.record(ctx, plan.NewManual(s.Project.Name, s.Host, st, acts), st)
 }
 
 // PlanRestore plans restoring a volume from a snapshot.
@@ -272,7 +367,7 @@ func (s *Session) PlanRestore(ctx context.Context, snapshot string) (*Planned, e
 			}
 			a := plan.Action{Kind: plan.RestoreSnapshot, Target: sn.Name, Volume: sn.Source,
 				Summary: fmt.Sprintf("restore volume %s from snapshot %s (taken %s); current contents are replaced", sn.Source, sn.Name, sn.Created.Format(time.RFC3339))}
-			return s.record(plan.NewManual(s.Project.Name, s.Host, st, []plan.Action{a}), st)
+			return s.record(ctx, plan.NewManual(s.Project.Name, s.Host, st, []plan.Action{a}), st)
 		}
 	}
 	return nil, fmt.Errorf("no snapshot %q for project %s", snapshot, s.Project.Name)
@@ -315,6 +410,8 @@ type Result struct {
 	PlanID    string            `json:"plan_id"`
 	Done      []string          `json:"done"`
 	Snapshots []engine.Snapshot `json:"snapshots,omitempty"`
+	Pruned    []string          `json:"pruned_snapshots,omitempty"`
+	Uploaded  []string          `json:"uploaded,omitempty"`
 	Output    []string          `json:"output,omitempty"`
 }
 
@@ -359,6 +456,25 @@ func (s *Session) Apply(ctx context.Context, planID string) (*Result, error) {
 	}
 	s.audit(pl.ID, "apply_start", map[string]any{"decision": v.Decision.String(), "approved_by": approver(appr)}, nil)
 
+	for _, up := range pl.Uploads {
+		l := s.localDocker(ctx)
+		li, ok := l.Image(ctx, up.Image)
+		if !ok || li.ID != up.LocalID {
+			return fail("refused", fmt.Errorf("local image %s changed since the plan was made; run plan again", up.Image))
+		}
+		if s.Engine.RemoteImageID(ctx, up.Image) == up.LocalID {
+			s.Engine.MarkPreloaded(up.Image)
+			continue
+		}
+		s.logf("upload %s from local Docker", up.Image)
+		n, err := s.Engine.Upload(ctx, l, up.Image)
+		s.audit(pl.ID, "upload", map[string]any{"image": up.Image, "local_id": up.LocalID, "bytes": n}, err)
+		if err != nil {
+			return res, fmt.Errorf("upload failed, nothing was changed: %w", err)
+		}
+		res.Uploaded = append(res.Uploaded, up.Image)
+	}
+
 	for _, vol := range v.Snapshot {
 		s.logf("snapshot %s", vol)
 		snap, err := s.Engine.TakeSnapshot(ctx, s.Project.Name, vol, pl.ID)
@@ -367,6 +483,14 @@ func (s *Session) Apply(ctx context.Context, planID string) (*Result, error) {
 		}
 		res.Snapshots = append(res.Snapshots, snap)
 		s.audit(pl.ID, "snapshot", snap, nil)
+		pruned, err := s.Engine.PruneSnapshots(ctx, s.Project.Name, vol, s.Policy.SnapshotBefore.KeepCount())
+		if err != nil {
+			s.logf("warning: %v", err)
+		}
+		if len(pruned) > 0 {
+			res.Pruned = append(res.Pruned, pruned...)
+			s.audit(pl.ID, "snapshot_pruned", pruned, nil)
+		}
 	}
 
 	// Mark before running so an interrupted apply is never replayed blindly.

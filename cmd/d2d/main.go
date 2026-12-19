@@ -52,7 +52,8 @@ func newApp() *cli.App {
 			&cli.StringFlag{Name: "ssh-key", EnvVars: []string{"D2D_SSH_KEY"}, Usage: "private key (default: ssh-agent, then ~/.ssh/id_*)"},
 			&cli.StringFlag{Name: "known-hosts", EnvVars: []string{"D2D_KNOWN_HOSTS"}, Usage: "known_hosts file (default ~/.ssh/known_hosts)"},
 			&cli.BoolFlag{Name: "insecure-ignore-host-key", Usage: "do not verify the server's SSH host key (testing only)"},
-			&cli.DurationFlag{Name: "startup-wait", Value: 3 * time.Second, Usage: "how long a new container must stay up before the old one is removed"},
+			&cli.DurationFlag{Name: "startup-wait", Value: 3 * time.Second, Usage: "how long a new container without a healthcheck must stay up before the old one is removed"},
+			&cli.BoolFlag{Name: "no-upload", EnvVars: []string{"D2D_NO_UPLOAD"}, Usage: "never upload locally built images; the server must pull every image"},
 		},
 		Commands: []*cli.Command{
 			{
@@ -323,6 +324,7 @@ func config(c *cli.Context) deploy.Config {
 		Actor:       "cli",
 		Log:         os.Stderr,
 		StartupWait: c.Duration("startup-wait"),
+		NoUpload:    c.Bool("no-upload"),
 	}
 }
 
@@ -373,6 +375,12 @@ func printPlan(w io.Writer, p *deploy.Planned) {
 		for _, ch := range a.Changes {
 			fmt.Fprintf(w, "  %-18s %-17s   %s\n", "", "", ch)
 		}
+	}
+	for _, up := range pl.Uploads {
+		fmt.Fprintf(w, "\nUpload from local Docker: %s (%s)", up.Image, shortID(up.LocalID))
+	}
+	if len(pl.Uploads) > 0 {
+		fmt.Fprintln(w)
 	}
 	if len(p.Verdict.Snapshot) > 0 {
 		fmt.Fprintf(w, "\nSnapshot before apply: %s\n", strings.Join(p.Verdict.Snapshot, ", "))
@@ -437,6 +445,9 @@ func apply(c *cli.Context, s *deploy.Session, id string) error {
 			fmt.Println(out)
 		}
 	}
+	if res != nil && len(res.Pruned) > 0 {
+		fmt.Printf("removed %d old snapshot(s): %s\n", len(res.Pruned), strings.Join(res.Pruned, ", "))
+	}
 	if err != nil {
 		return err
 	}
@@ -455,4 +466,12 @@ func yesNo(b bool) string {
 		return "yes"
 	}
 	return "no"
+}
+
+func shortID(id string) string {
+	id = strings.TrimPrefix(id, "sha256:")
+	if len(id) > 12 {
+		return id[:12]
+	}
+	return id
 }

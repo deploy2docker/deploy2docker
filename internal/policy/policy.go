@@ -52,6 +52,20 @@ type Host struct {
 type SnapshotRule struct {
 	Volumes []string    `yaml:"volumes"`
 	On      []plan.Kind `yaml:"on"`
+	// Keep is how many snapshots to keep per volume; older ones are deleted
+	// after a new one is taken. Unset means DefaultKeep, 0 keeps all.
+	Keep *int `yaml:"keep"`
+}
+
+// DefaultKeep is the number of snapshots kept per volume by default.
+const DefaultKeep = 10
+
+// KeepCount returns the effective retention (0 = keep all).
+func (r SnapshotRule) KeepCount() int {
+	if r.Keep == nil {
+		return DefaultKeep
+	}
+	return *r.Keep
 }
 
 // Policy is the parsed policy file.
@@ -129,6 +143,9 @@ func (p *Policy) validate() error {
 		if err := check(field, kinds); err != nil {
 			return err
 		}
+	}
+	if p.SnapshotBefore.Keep != nil && *p.SnapshotBefore.Keep < 0 {
+		return fmt.Errorf("snapshot_before.keep must be 0 (keep all) or more")
 	}
 	if p.DefaultHost != "" {
 		if _, ok := p.Hosts[p.DefaultHost]; !ok {

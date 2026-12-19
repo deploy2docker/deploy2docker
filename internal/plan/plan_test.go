@@ -176,3 +176,26 @@ func TestStateHash(t *testing.T) {
 		t.Error("container change must change the hash")
 	}
 }
+
+func TestUploadsArePartOfThePlanID(t *testing.T) {
+	p := load(t, base)
+	empty := State{Services: map[string]engine.Observed{}}
+	a := Compute(p, empty, "h", Options{})
+	id := a.ID
+	a.SetUploads([]Upload{{Image: "app:dev", LocalID: "sha256:1"}})
+	if a.ID == id {
+		t.Error("uploads must change the plan id")
+	}
+	if err := a.Verify(); err != nil {
+		t.Error(err)
+	}
+	a.Uploads[0].LocalID = "sha256:2"
+	if err := a.Verify(); err == nil {
+		t.Error("a changed upload must be detected")
+	}
+	b := Compute(p, empty, "h", Options{})
+	b.Add(Action{Kind: Restart, Service: "web"})
+	if b.ID == id || b.Verify() != nil {
+		t.Error("Add must recompute the id")
+	}
+}

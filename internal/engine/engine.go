@@ -4,6 +4,7 @@ package engine
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -42,8 +43,13 @@ type Engine struct {
 	Log         io.Writer
 	HelperImage string
 	// StartupWait is how long a new container must stay up before the old
-	// one is removed.
+	// one is removed. Containers with a healthcheck wait until healthy instead.
 	StartupWait time.Duration
+	// Auth returns the encoded registry credentials for an image, or "".
+	Auth func(ctx context.Context, image string) (string, error)
+	// preloaded holds image refs uploaded in this session, so they are not
+	// pulled over again from a registry.
+	preloaded map[string]bool
 }
 
 // ConnectOptions configure Connect.
@@ -130,6 +136,11 @@ type Observed struct {
 	Spec        spec.Service
 	SpecHash    string
 	Previous    *spec.Service
+	ImageID     string
+	// Pin and PreviousPin are server-local tags of the exact image this
+	// container runs and the one the container it replaced ran.
+	Pin         string
+	PreviousPin string
 }
 
 // Services returns managed service containers of a project keyed by service.
@@ -149,7 +160,7 @@ func (e *Engine) Services(ctx context.Context, project string) (map[string]Obser
 			// leftovers like "<name>-d2d-old" from an interrupted deploy
 			continue
 		}
-		o := Observed{ContainerID: c.ID, Name: name, State: c.State, Status: c.Status, SpecHash: c.Labels[spec.LabelSpecHash]}
+		o := Observed{ContainerID: c.ID, Name: name, State: c.State, Status: c.Status, SpecHash: c.Labels[spec.LabelSpecHash], ImageID: c.ImageID, Pin: c.Labels[spec.LabelImagePin], PreviousPin: c.Labels[spec.LabelPreviousPin]}
 		if raw := c.Labels[spec.LabelSpec]; raw != "" {
 			if err := json.Unmarshal([]byte(raw), &o.Spec); err != nil {
 				return nil, fmt.Errorf("container %s has an unreadable %s label: %w", name, spec.LabelSpec, err)
@@ -242,7 +253,25 @@ func (e *Engine) RemoveVolume(ctx context.Context, name string) error {
 // Pull pulls an image. If the pull fails but the image is already on the
 // server (for example pushed with docker pussh), it is used as is.
 func (e *Engine) Pull(ctx context.Context, ref string) error {
-	rc, err := e.cli.ImagePull(ctx, ref, image.PullOptions{})
+	if e.preloaded[ref] {
+		return nil
+	}
+	if strings.HasPrefix(ref, "sha256:") || strings.HasPrefix(ref, "d2d-keep/") {
+		// a server-local image kept for rollback: it must be on the server
+		if _, err := e.cli.ImageInspect(ctx, ref); err != nil {
+			return fmt.Errorf("image %s is no longer on the server", ref)
+		}
+		return nil
+	}
+	opts := image.PullOptions{}
+	if e.Auth != nil {
+		enc, err := e.Auth(ctx, ref)
+		if err != nil {
+			e.logf("  warning: could not read registry credentials for %s: %v", ref, err)
+		}
+		opts.RegistryAuth = enc
+	}
+	rc, err := e.cli.ImagePull(ctx, ref, opts)
 	if err == nil {
 		_, err = io.Copy(io.Discard, rc)
 		_ = rc.Close()
@@ -257,7 +286,7 @@ func (e *Engine) Pull(ctx context.Context, ref string) error {
 	return fmt.Errorf("pull %s: %w", ref, err)
 }
 
-func (e *Engine) createContainer(ctx context.Context, project, name string, s spec.Service, previous *spec.Service, cmdOverride []string, oneOff bool) (string, error) {
+func (e *Engine) createContainer(ctx context.Context, project, name string, s spec.Service, previous *spec.Service, pin, previousPin string, cmdOverride []string, oneOff bool) (string, error) {
 	specJSON, _ := json.Marshal(s)
 	labels := map[string]string{}
 	for k, v := range s.Labels {
@@ -271,6 +300,12 @@ func (e *Engine) createContainer(ctx context.Context, project, name string, s sp
 		if previous != nil {
 			prevJSON, _ := json.Marshal(previous)
 			labels[spec.LabelPreviousSpec] = string(prevJSON)
+		}
+		if pin != "" {
+			labels[spec.LabelImagePin] = pin
+		}
+		if previousPin != "" {
+			labels[spec.LabelPreviousPin] = previousPin
 		}
 	}
 	env := make([]string, 0, len(s.Env))
@@ -310,6 +345,9 @@ func (e *Engine) createContainer(ctx context.Context, project, name string, s sp
 	if len(s.Entrypoint) > 0 {
 		cfg.Entrypoint = s.Entrypoint
 	}
+	if s.Health != nil && !oneOff {
+		cfg.Healthcheck = &container.HealthConfig{Test: s.Health.Test, Interval: s.Health.Interval, Timeout: s.Health.Timeout, StartPeriod: s.Health.StartPeriod, Retries: s.Health.Retries}
+	}
 	host := &container.HostConfig{PortBindings: bindings, Mounts: mounts}
 	if !oneOff {
 		host.RestartPolicy = restartPolicy(s.Restart)
@@ -343,10 +381,13 @@ func (e *Engine) Deploy(ctx context.Context, project string, s spec.Service, old
 	}
 	name := spec.ContainerName(project, s.Name)
 	var previous *spec.Service
+	previousPin := ""
+	pin := e.pin(ctx, project, s.Name, s.Image)
 	oldName := name + "-d2d-old"
 	if old != nil {
 		prev := old.Spec
 		previous = &prev
+		previousPin = old.Pin
 		// clear leftovers from an interrupted deploy
 		_ = e.cli.ContainerRemove(ctx, oldName, container.RemoveOptions{Force: true})
 		if err := e.cli.ContainerRename(ctx, old.ContainerID, oldName); err != nil {
@@ -372,7 +413,7 @@ func (e *Engine) Deploy(ctx context.Context, project string, s spec.Service, old
 		}
 		return cause
 	}
-	id, err := e.createContainer(ctx, project, name, s, previous, nil, false)
+	id, err := e.createContainer(ctx, project, name, s, previous, pin, previousPin, nil, false)
 	if err != nil {
 		return restore(fmt.Errorf("create %s: %w", name, err))
 	}
@@ -387,10 +428,56 @@ func (e *Engine) Deploy(ctx context.Context, project string, s spec.Service, old
 			e.logf("  warning: could not remove old container %s: %v", oldName, err)
 		}
 	}
+	e.prunePins(ctx, project, s.Name, pin, previousPin)
 	return nil
 }
 
+// pin tags the image a service is about to run under a server-local name,
+// so it survives the original tag being moved. Returns "" on failure.
+func (e *Engine) pin(ctx context.Context, project, service, ref string) string {
+	info, err := e.cli.ImageInspect(ctx, ref)
+	if err != nil {
+		return ""
+	}
+	p := spec.PinRef(project, service, info.ID)
+	if p == ref {
+		return p
+	}
+	if err := e.cli.ImageTag(ctx, info.ID, p); err != nil {
+		e.logf("  warning: could not pin %s for rollback: %v", ref, err)
+		return ""
+	}
+	return p
+}
+
+// prunePins removes pin tags of a service other than the ones in use.
+func (e *Engine) prunePins(ctx context.Context, project, service string, keep ...string) {
+	repo := spec.PinRepo(project, service)
+	list, err := e.cli.ImageList(ctx, image.ListOptions{Filters: filters.NewArgs(filters.Arg("reference", repo+":*"))})
+	if err != nil {
+		return
+	}
+	k := map[string]bool{}
+	for _, x := range keep {
+		k[x] = true
+	}
+	for _, img := range list {
+		for _, tag := range img.RepoTags {
+			if strings.HasPrefix(tag, repo+":") && !k[tag] {
+				_, _ = e.cli.ImageRemove(ctx, tag, image.RemoveOptions{})
+			}
+		}
+	}
+}
+
 func (e *Engine) checkStaysUp(ctx context.Context, id string) error {
+	info, err := e.cli.ContainerInspect(ctx, id)
+	if err != nil {
+		return err
+	}
+	if info.Config != nil && info.Config.Healthcheck != nil && len(info.Config.Healthcheck.Test) > 0 && info.Config.Healthcheck.Test[0] != "NONE" {
+		return e.waitHealthy(ctx, id, info.Config.Healthcheck)
+	}
 	if e.StartupWait <= 0 {
 		return nil
 	}
@@ -399,7 +486,7 @@ func (e *Engine) checkStaysUp(ctx context.Context, id string) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	info, err := e.cli.ContainerInspect(ctx, id)
+	info, err = e.cli.ContainerInspect(ctx, id)
 	if err != nil {
 		return err
 	}
@@ -410,6 +497,63 @@ func (e *Engine) checkStaysUp(ctx context.Context, id string) error {
 		return fmt.Errorf("exited with code %d; last logs:\n%s", info.State.ExitCode, e.tail(ctx, id, 20))
 	}
 	return nil
+}
+
+// HealthDeadline is how long waitHealthy waits for a container with the
+// given healthcheck, using Docker's defaults for unset values, capped at
+// ten minutes.
+func HealthDeadline(h *container.HealthConfig) time.Duration {
+	interval, timeout, retries := h.Interval, h.Timeout, h.Retries
+	if interval == 0 {
+		interval = 30 * time.Second
+	}
+	if timeout == 0 {
+		timeout = 30 * time.Second
+	}
+	if retries == 0 {
+		retries = 3
+	}
+	d := h.StartPeriod + time.Duration(retries+1)*(interval+timeout) + 10*time.Second
+	if d > 10*time.Minute {
+		d = 10 * time.Minute
+	}
+	return d
+}
+
+func (e *Engine) waitHealthy(ctx context.Context, id string, h *container.HealthConfig) error {
+	deadline := time.Now().Add(HealthDeadline(h))
+	for {
+		info, err := e.cli.ContainerInspect(ctx, id)
+		if err != nil {
+			return err
+		}
+		st := info.State
+		if st != nil {
+			if !st.Running || st.Restarting {
+				return fmt.Errorf("exited with code %d before becoming healthy; last logs:\n%s", st.ExitCode, e.tail(ctx, id, 20))
+			}
+			if st.Health != nil {
+				switch st.Health.Status {
+				case container.Healthy:
+					return nil
+				case container.Unhealthy:
+					msg := ""
+					if n := len(st.Health.Log); n > 0 {
+						msg = strings.TrimSpace(st.Health.Log[n-1].Output)
+					}
+					return fmt.Errorf("healthcheck failed: %s", msg)
+				}
+			}
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("not healthy after %s", HealthDeadline(h))
+		}
+		select {
+		case <-time.After(time.Second):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 }
 
 func (e *Engine) tail(ctx context.Context, id string, n int) string {
@@ -432,7 +576,7 @@ func (e *Engine) RunOnce(ctx context.Context, project string, s spec.Service, cm
 		return -1, "", err
 	}
 	name := fmt.Sprintf("%s-%s-run-%d", project, s.Name, time.Now().Unix())
-	id, err := e.createContainer(ctx, project, name, s, nil, cmd, true)
+	id, err := e.createContainer(ctx, project, name, s, nil, "", "", cmd, true)
 	if err != nil {
 		return -1, "", err
 	}
@@ -638,4 +782,153 @@ func (e *Engine) StartContainers(ctx context.Context, ids []string) error {
 func (e *Engine) Restart(ctx context.Context, project, service string) error {
 	timeout := 30
 	return e.cli.ContainerRestart(ctx, spec.ContainerName(project, service), container.StopOptions{Timeout: &timeout})
+}
+
+// PruneSnapshots deletes the oldest snapshots of a volume beyond keep.
+func (e *Engine) PruneSnapshots(ctx context.Context, project, vol string, keep int) ([]string, error) {
+	if keep <= 0 {
+		return nil, nil
+	}
+	all, err := e.Snapshots(ctx, project)
+	if err != nil {
+		return nil, err
+	}
+	var removed []string
+	n := 0
+	for _, sn := range all { // newest first
+		if sn.Source != vol {
+			continue
+		}
+		n++
+		if n <= keep {
+			continue
+		}
+		if err := e.cli.VolumeRemove(ctx, sn.Name, false); err != nil {
+			return removed, fmt.Errorf("remove old snapshot %s: %w", sn.Name, err)
+		}
+		removed = append(removed, sn.Name)
+	}
+	return removed, nil
+}
+
+// LocalImage describes an image in the deployer's own Docker.
+type LocalImage struct {
+	ID string
+}
+
+// Local is the deployer's own Docker daemon, used to upload images.
+type Local struct {
+	cli *client.Client
+	// Auth returns encoded registry credentials for an image, or "".
+	Auth func(ctx context.Context, image string) (string, error)
+}
+
+// ConnectLocal connects to the local Docker daemon, or returns nil when
+// there is none.
+func ConnectLocal(ctx context.Context) *Local {
+	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+	if err != nil {
+		return nil
+	}
+	pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if _, err := cli.Ping(pctx); err != nil {
+		_ = cli.Close()
+		return nil
+	}
+	return &Local{cli: cli}
+}
+
+// Close releases the local client.
+func (l *Local) Close() {
+	if l != nil {
+		_ = l.cli.Close()
+	}
+}
+
+// Image inspects a local image; ok is false when it does not exist.
+func (l *Local) Image(ctx context.Context, ref string) (LocalImage, bool) {
+	if l == nil {
+		return LocalImage{}, false
+	}
+	info, err := l.cli.ImageInspect(ctx, ref)
+	if err != nil {
+		return LocalImage{}, false
+	}
+	return LocalImage{ID: info.ID}, true
+}
+
+// InRegistry reports whether the image's registry serves this reference,
+// in which case the server should pull it rather than get an upload.
+func (l *Local) InRegistry(ctx context.Context, ref string) bool {
+	if l == nil {
+		return false
+	}
+	enc := ""
+	if l.Auth != nil {
+		enc, _ = l.Auth(ctx, ref)
+	}
+	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	_, err := l.cli.DistributionInspect(cctx, ref, enc)
+	return err == nil
+}
+
+// RemoteImageID returns the server's ID for an image, or "" if absent.
+func (e *Engine) RemoteImageID(ctx context.Context, ref string) string {
+	info, err := e.cli.ImageInspect(ctx, ref)
+	if err != nil {
+		return ""
+	}
+	return info.ID
+}
+
+// Upload streams an image from the local Docker to the server (docker save
+// | gzip | docker load) and marks it so it is not pulled again.
+func (e *Engine) Upload(ctx context.Context, l *Local, ref string) (int64, error) {
+	rc, err := l.cli.ImageSave(ctx, []string{ref})
+	if err != nil {
+		return 0, fmt.Errorf("save %s locally: %w", ref, err)
+	}
+	defer rc.Close()
+	pr, pw := io.Pipe()
+	counter := &countingWriter{}
+	go func() {
+		gz, _ := gzip.NewWriterLevel(io.MultiWriter(pw, counter), gzip.BestSpeed)
+		_, err := io.Copy(gz, rc)
+		if cerr := gz.Close(); err == nil {
+			err = cerr
+		}
+		pw.CloseWithError(err)
+	}()
+	resp, err := e.cli.ImageLoad(ctx, pr, client.ImageLoadWithQuiet(true))
+	if err != nil {
+		_ = pr.CloseWithError(err)
+		return counter.n, fmt.Errorf("load %s on the server: %w", ref, err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if bytes.Contains(body, []byte(`"error"`)) {
+		return counter.n, fmt.Errorf("load %s on the server: %s", ref, strings.TrimSpace(string(body)))
+	}
+	if e.preloaded == nil {
+		e.preloaded = map[string]bool{}
+	}
+	e.preloaded[ref] = true
+	return counter.n, nil
+}
+
+type countingWriter struct{ n int64 }
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	c.n += int64(len(p))
+	return len(p), nil
+}
+
+// MarkPreloaded records that ref is already correct on the server.
+func (e *Engine) MarkPreloaded(ref string) {
+	if e.preloaded == nil {
+		e.preloaded = map[string]bool{}
+	}
+	e.preloaded[ref] = true
 }
