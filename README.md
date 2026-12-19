@@ -185,7 +185,6 @@ Rejected with an error, because ignoring them would change behaviour: `build` (b
 - The guarantees hold for an agent that reaches the server only through `d2d mcp`. An agent that also has a shell with your SSH key, or write access to `.d2d/`, can bypass any tool. `d2d approve` refuses to run without a terminal, which stops scripted approvals, but it is not a sandbox. With `approve_in_client`, the MCP client is trusted to show the approval form to a person.
 - `.d2d/plans` holds full plans including environment values (mode 0600, and `.d2d/` is git-ignored). Audit entries and everything shown to agents are redacted.
 - One host per command, no rolling deploys across several servers yet, and a short gap while the old container stops and the new one starts for services that publish host ports (proxied services overlap instead).
-- When caddy-docker-proxy reloads its config, a rare request can be refused (about 1 in a few thousand during a reload in our tests).
 
 ## Development
 
