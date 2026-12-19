@@ -24,9 +24,9 @@ It also takes care of the parts of shipping that usually need extra tools:
 
 ## Install
 
+Download a binary for macOS, Linux or Windows from [Releases](https://github.com/deploy2docker/deploy2docker/releases), or:
+
 ```sh
-brew install deploy2docker/deploy2docker/d2d
-# or
 go install github.com/deploy2docker/deploy2docker/cmd/d2d@latest
 ```
 

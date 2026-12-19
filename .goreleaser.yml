@@ -31,19 +31,6 @@ changelog:
       - "^docs:"
       - "^test:"
 
-brews:
-  - name: d2d
-    repository:
-      owner: deploy2docker
-      name: homebrew-deploy2docker
-      token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
-    directory: Formula
-    homepage: "https://github.com/deploy2docker/deploy2docker"
-    description: "Deploy compose apps over SSH with plans, policies and snapshots, safe for AI agents"
-    license: "MIT"
-    test: |
-      system "#{bin}/d2d", "--version"
-
 release:
   # lets a failed release job be re-run after its files were uploaded
   replace_existing_artifacts: true
