@@ -19,5 +19,10 @@ jobs:
         run: test -z "$(gofmt -l .)"
       - name: Unit tests
         run: go test ./...
-      - name: End-to-end tests (real Docker daemon)
-        run: D2D_E2E=1 go test -run TestAgentFlow -v ./internal/mcpserver/
+      - name: Start a second Docker daemon to act as the server
+        run: |
+          docker run -d --privileged --name server -p 2375:2375 -e DOCKER_TLS_CERTDIR= docker:dind --host=tcp://0.0.0.0:2375
+          for i in $(seq 60); do docker -H tcp://localhost:2375 info >/dev/null 2>&1 && exit 0; sleep 2; done
+          docker logs server; exit 1
+      - name: End-to-end tests (real Docker daemons)
+        run: D2D_E2E=1 D2D_E2E_REMOTE=tcp://localhost:2375 go test -count=1 -v -run 'TestAgentFlow|TestShipFromLaptop' ./internal/...

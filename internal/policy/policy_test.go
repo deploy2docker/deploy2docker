@@ -110,3 +110,16 @@ func TestResolveHost(t *testing.T) {
 		t.Error("no host should be an error")
 	}
 }
+
+func TestKeep(t *testing.T) {
+	if Default().SnapshotBefore.KeepCount() != DefaultKeep {
+		t.Error("default keep")
+	}
+	p, err := Parse([]byte("snapshot_before:\n  keep: 0\n"))
+	if err != nil || p.SnapshotBefore.KeepCount() != 0 {
+		t.Errorf("keep 0 means keep all: %v", err)
+	}
+	if _, err := Parse([]byte("snapshot_before:\n  keep: -1\n")); err == nil {
+		t.Error("negative keep must be rejected")
+	}
+}

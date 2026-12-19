@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Label keys written on every managed object.
@@ -20,6 +21,8 @@ const (
 	LabelSpec         = "d2d.spec"
 	LabelSpecHash     = "d2d.spec-hash"
 	LabelPreviousSpec = "d2d.previous-spec"
+	LabelImagePin     = "d2d.image-pin"
+	LabelPreviousPin  = "d2d.previous-image-pin"
 	LabelSnapshot     = "d2d.snapshot"
 	LabelSnapSource   = "d2d.snapshot.source"
 	LabelSnapCreated  = "d2d.snapshot.created"
@@ -38,7 +41,21 @@ type Service struct {
 	Networks   []string          `json:"networks,omitempty"`
 	Restart    string            `json:"restart,omitempty"`
 	Labels     map[string]string `json:"labels,omitempty"`
+	Health     *Health           `json:"health,omitempty"`
 }
+
+// Health is a container healthcheck. A Test of ["NONE"] disables the
+// image's own healthcheck.
+type Health struct {
+	Test        []string      `json:"test"`
+	Interval    time.Duration `json:"interval,omitempty"`
+	Timeout     time.Duration `json:"timeout,omitempty"`
+	StartPeriod time.Duration `json:"start_period,omitempty"`
+	Retries     int           `json:"retries,omitempty"`
+}
+
+// Disabled reports whether the healthcheck turns checks off.
+func (h *Health) Disabled() bool { return h != nil && len(h.Test) > 0 && h.Test[0] == "NONE" }
 
 // Port publishes a container port on the host.
 type Port struct {
@@ -119,6 +136,9 @@ func (s Service) Diff(o Service) []string {
 	if !reflect.DeepEqual(a.Labels, b.Labels) {
 		out = append(out, "labels")
 	}
+	if !reflect.DeepEqual(a.Health, b.Health) {
+		out = append(out, "healthcheck")
+	}
 	return out
 }
 
@@ -172,6 +192,21 @@ func VolumeName(project, volume string) string { return project + "_" + volume }
 
 // NetworkName is the Docker name of a project network.
 func NetworkName(project, network string) string { return project + "_" + network }
+
+// PinRepo is the server-local repository that keeps the exact images a
+// service runs and ran, so rollback works even after a tag was reused.
+func PinRepo(project, service string) string {
+	return "d2d-keep/" + project + "-" + service
+}
+
+// PinRef is the pin tag for one image ID.
+func PinRef(project, service, imageID string) string {
+	id := strings.TrimPrefix(imageID, "sha256:")
+	if len(id) > 12 {
+		id = id[:12]
+	}
+	return PinRepo(project, service) + ":" + id
+}
 
 // ContainerName is the Docker name of a service container.
 func ContainerName(project, service string) string { return project + "-" + service }

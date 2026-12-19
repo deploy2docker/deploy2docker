@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -32,7 +33,6 @@ var unsupported = map[string]string{
 // returned for them.
 var ignored = map[string]bool{
 	"depends_on":     true,
-	"healthcheck":    true,
 	"container_name": true,
 	"logging":        true,
 }
@@ -54,6 +54,67 @@ type rawService struct {
 	Networks    nameList   `yaml:"networks"`
 	Restart     string     `yaml:"restart"`
 	Labels      listOrMap  `yaml:"labels"`
+	Healthcheck *rawHealth `yaml:"healthcheck"`
+}
+
+type rawHealth struct {
+	Test        healthTest `yaml:"test"`
+	Interval    string     `yaml:"interval"`
+	Timeout     string     `yaml:"timeout"`
+	StartPeriod string     `yaml:"start_period"`
+	Retries     int        `yaml:"retries"`
+	Disable     bool       `yaml:"disable"`
+}
+
+// healthTest accepts a string (run with the shell) or an exec-form list.
+type healthTest []string
+
+func (h *healthTest) UnmarshalYAML(n *yaml.Node) error {
+	switch n.Kind {
+	case yaml.ScalarNode:
+		*h = []string{"CMD-SHELL", n.Value}
+		return nil
+	case yaml.SequenceNode:
+		var l []string
+		if err := n.Decode(&l); err != nil {
+			return err
+		}
+		*h = l
+		return nil
+	}
+	return fmt.Errorf("line %d: healthcheck test must be a string or a list", n.Line)
+}
+
+func toHealth(r *rawHealth) (*spec.Health, error) {
+	if r == nil {
+		return nil, nil
+	}
+	if r.Disable {
+		return &spec.Health{Test: []string{"NONE"}}, nil
+	}
+	if len(r.Test) == 0 {
+		return nil, fmt.Errorf("healthcheck: test is required")
+	}
+	switch r.Test[0] {
+	case "CMD", "CMD-SHELL", "NONE":
+	default:
+		return nil, fmt.Errorf("healthcheck: a test list must start with CMD, CMD-SHELL or NONE")
+	}
+	h := &spec.Health{Test: r.Test, Retries: r.Retries}
+	for _, d := range []struct {
+		in  string
+		out *time.Duration
+	}{{r.Interval, &h.Interval}, {r.Timeout, &h.Timeout}, {r.StartPeriod, &h.StartPeriod}} {
+		if d.in == "" {
+			continue
+		}
+		v, err := time.ParseDuration(d.in)
+		if err != nil || v < 0 {
+			return nil, fmt.Errorf("healthcheck: invalid duration %q", d.in)
+		}
+		*d.out = v
+	}
+	return h, nil
 }
 
 // Project is a parsed compose file.
@@ -186,6 +247,11 @@ func toSpec(project, name string, rs rawService, declaredVolumes map[string]bool
 		Labels:     map[string]string(rs.Labels),
 		Restart:    rs.Restart,
 	}
+	health, err := toHealth(rs.Healthcheck)
+	if err != nil {
+		return s, err
+	}
+	s.Health = health
 	if s.Restart == "" {
 		s.Restart = "unless-stopped"
 	}

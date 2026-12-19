@@ -60,7 +60,17 @@ type Plan struct {
 	CreatedAt time.Time `json:"created_at"`
 	StateHash string    `json:"state_hash"`
 	Actions   []Action  `json:"actions"`
-	Warnings  []string  `json:"warnings,omitempty"`
+	// Uploads are locally built images copied to the server before the
+	// actions run. The local image ID is part of the plan, so a rebuilt
+	// image needs a new plan.
+	Uploads  []Upload `json:"uploads,omitempty"`
+	Warnings []string `json:"warnings,omitempty"`
+}
+
+// Upload is an image copied from the deployer's Docker to the server.
+type Upload struct {
+	Image   string `json:"image"`
+	LocalID string `json:"local_id"`
 }
 
 // State is what is currently on the server for a project.
@@ -222,13 +232,26 @@ func NewManual(project, host string, st State, actions []Action) *Plan {
 	return pl
 }
 
+// Add appends an action and recomputes the plan ID.
+func (pl *Plan) Add(a Action) {
+	pl.Actions = append(pl.Actions, a)
+	pl.finish()
+}
+
+// SetUploads records the images to upload and recomputes the plan ID.
+func (pl *Plan) SetUploads(u []Upload) {
+	pl.Uploads = u
+	pl.finish()
+}
+
 func (pl *Plan) finish() {
 	pl.CreatedAt = time.Now().UTC().Truncate(time.Second)
 	h := sha256.New()
 	b, _ := json.Marshal(struct {
 		Project, Host, StateHash string
 		Actions                  []Action
-	}{pl.Project, pl.Host, pl.StateHash, pl.Actions})
+		Uploads                  []Upload `json:",omitempty"`
+	}{pl.Project, pl.Host, pl.StateHash, pl.Actions, pl.Uploads})
 	h.Write(b)
 	pl.ID = hex.EncodeToString(h.Sum(nil))[:12]
 }

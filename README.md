@@ -14,6 +14,13 @@ What makes it different is the safety model. Every change goes through the same 
 
 Agents get no way to approve. A plan that needs a person stops and tells the agent which command the person should run.
 
+It also takes care of the parts of shipping that usually need extra tools:
+
+- **No registry needed.** An image you built locally is uploaded to the server over the same SSH connection. Rebuild under the same tag (`myapp:dev`) and the next plan picks it up. The local image ID is part of the plan, so an image rebuilt after review needs a new plan.
+- **Private registries.** When the server pulls, it uses your own `docker login` (from `~/.docker/config.json` and credential helpers).
+- **Healthchecks.** A compose `healthcheck` decides when a new release is up. If it turns unhealthy, the previous container is put back.
+- **Exact rollbacks.** The image each release ran is pinned on the server, so rollback returns to the same bytes even if the tag has moved.
+
 ## Install
 
 ```sh
@@ -79,7 +86,7 @@ A typical agent session: `status`, `plan`, show the plan to the user, `apply`. I
 | `d2d mcp` | Serve the MCP tools on stdio |
 | `d2d init --ssh user@host` | Write an example policy file |
 
-Global flags: `--dir/-C`, `--file/-f`, `--policy`, `--host/-H` (a host name from the policy, `ssh://user@host:port`, or `local`; also `D2D_HOST`), `--ssh-key`, `--known-hosts`, `--socket`, `--startup-wait`.
+Global flags: `--dir/-C`, `--file/-f`, `--policy`, `--host/-H` (a host name from the policy, `ssh://user@host:port`, `local`, or a `unix://`/`tcp://` Docker host; also `D2D_HOST`), `--ssh-key`, `--known-hosts`, `--socket`, `--startup-wait`, `--no-upload`.
 
 ## Policy file
 
@@ -108,6 +115,7 @@ deny:            # refused; over MCP even an approval cannot override
 snapshot_before:
   volumes: [pgdata]        # compose volume names, or ["*"] for all
   on: [change_config, remove_service, run_command, restore_snapshot]
+  keep: 10                 # snapshots kept per volume (0 keeps all)
 ```
 
 Rules:
@@ -116,24 +124,26 @@ Rules:
 - A plan's decision is its strictest action. One denied action blocks the whole plan.
 - Without a policy file, the defaults above apply, with `volumes: ["*"]`.
 
-Action kinds: `create_network`, `create_volume`, `add_service`, `update_image` (only the image changed), `change_env` (only environment changed), `change_config` (anything else), `remove_service`, `remove_volume`, `run_command`, `restart`, `rollback`, `restore_snapshot`.
+Action kinds: `create_network`, `create_volume`, `add_service`, `update_image` (only the image changed, or a local image was rebuilt), `change_env` (only environment changed), `change_config` (anything else), `remove_service`, `remove_volume`, `run_command`, `restart`, `rollback`, `restore_snapshot`.
 
 ## How it works
 
 - **No server state files.** Each container carries labels with its spec, a hash of it, and the spec it replaced. That is what `plan` diffs against and what `rollback` returns to. Container names are `<project>-<service>`; volumes and networks are `<project>_<name>`, as in Compose.
-- **Snapshots are volumes.** A snapshot of `blog_pgdata` is a volume named `d2d-snap-blog_pgdata-<time>`, filled by a short-lived `alpine` container with no network. Containers using the source volume are paused during the copy. Remove old snapshots with `docker volume rm` when you no longer need them.
+- **Snapshots are volumes.** A snapshot of `blog_pgdata` is a volume named `d2d-snap-blog_pgdata-<time>-<id>`, filled by a short-lived `alpine` container with no network. Containers using the source volume are paused during the copy. The newest `keep` snapshots per volume are kept.
+- **Image upload.** At plan time, every image the plan needs is checked: if your local Docker has it, the server lacks that exact version, and no registry serves the tag, it is listed under "Upload from local Docker". Apply streams it as `docker save | gzip | docker load` over SSH. Use `--no-upload` to turn this off.
+- **Pinned images.** Each container's image is also tagged `d2d-keep/<project>-<service>:<id>` on the server; the current and previous pins per service are kept.
 - **Drift check.** A plan records a fingerprint of the containers, volumes and networks it saw. `apply` refuses if that changed, and a plan can run only once.
-- **Safe replace.** The old container is renamed and stopped, the new one started and watched for `--startup-wait` (3s). If it exits or restarts, it is removed and the old one comes back.
+- **Safe replace.** The old container is renamed and stopped, and the new one started. With a healthcheck, d2d waits until it is healthy; without one, it watches it for `--startup-wait` (3s). If it fails, it is removed and the old one comes back.
 
 ## Compose support
 
-Supported per service: `image`, `command`, `entrypoint`, `environment` (list or map), `ports` (short syntax, ranges, host IP, protocol), `volumes` (named volumes and absolute host paths), `networks`, `restart`, `labels`. `${VAR}`, `${VAR:-default}` and `${VAR:?error}` are expanded from your shell environment.
+Supported per service: `image`, `command`, `entrypoint`, `environment` (list or map), `ports` (short syntax, ranges, host IP, protocol), `volumes` (named volumes and absolute host paths), `networks`, `restart`, `labels`, `healthcheck`. `${VAR}`, `${VAR:-default}` and `${VAR:?error}` are expanded from your shell environment.
 
-Rejected with an error, because ignoring them would change behaviour: `build` (build in CI and push), `deploy`, `secrets`, `configs`, `extends`, relative bind mounts. Ignored with a warning: `depends_on`, `healthcheck`, `container_name`, `logging`.
+Rejected with an error, because ignoring them would change behaviour: `build` (build in CI and push), `deploy`, `secrets`, `configs`, `extends`, relative bind mounts. Ignored with a warning: `depends_on`, `container_name`, `logging`.
 
 ## Limits and threat model
 
-- Images are pulled by the server without registry credentials. For private images, push them straight to the server with [`docker pussh`](https://github.com/psviderski/unregistry) or pre-pull them; `d2d` uses an image already on the server when the pull fails.
+- Uploads send the whole image, not only missing layers. For very large images, [`docker pussh`](https://github.com/psviderski/unregistry) or a registry is faster.
 - Snapshots are crash-consistent copies on the same disk. They protect against an agent's mistake, not against losing the server. Keep real backups.
 - The guarantees hold for an agent that reaches the server only through `d2d mcp`. An agent that also has a shell with your SSH key, or write access to `.d2d/`, can bypass any tool. `d2d approve` refuses to run without a terminal, which stops scripted approvals, but it is not a sandbox.
 - `.d2d/plans` holds full plans including environment values (mode 0600, and `.d2d/` is git-ignored). Audit entries and everything shown to agents are redacted.
@@ -143,7 +153,8 @@ Rejected with an error, because ignoring them would change behaviour: `build` (b
 
 ```sh
 go test ./...                                   # unit tests
-D2D_E2E=1 go test ./internal/mcpserver/ -v      # end-to-end against a local Docker daemon
+D2D_E2E=1 go test ./internal/... -run 'TestAgentFlow|TestShipFromLaptop' -v   # end-to-end against local Docker
+# add D2D_E2E_REMOTE=tcp://localhost:2375 (a second daemon) to also test image upload
 ```
 
 ## License
