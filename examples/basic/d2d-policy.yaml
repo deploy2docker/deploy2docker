@@ -1,0 +1,25 @@
+hosts:
+  prod:
+    ssh: deploy@203.0.113.10
+
+auto:
+  - create_network
+  - create_volume
+  - update_image
+  - restart
+  - rollback
+
+needs_approval:
+  - add_service
+  - change_env
+  - change_config
+  - remove_service
+  - run_command
+  - restore_snapshot
+
+deny:
+  - remove_volume
+
+snapshot_before:
+  volumes: [pgdata]
+  on: [change_config, remove_service, run_command, restore_snapshot]
