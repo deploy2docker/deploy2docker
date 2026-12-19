@@ -3,7 +3,9 @@ name: blog
 services:
   web:
     image: ghcr.io/example/blog:1.4.2
-    ports: ["8080:3000"]
+    expose: ["3000"]
+    x-d2d:
+      domain: blog.example.com   # HTTPS via the shared Caddy proxy
     environment:
       DATABASE_URL: postgres://blog:${DB_PASSWORD}@db:5432/blog
     networks: [default]

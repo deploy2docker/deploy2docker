@@ -223,6 +223,14 @@ func newApp() *cli.App {
 							fmt.Fprintf(tw, "%s\t-\tnot deployed\tno\tno\n", m)
 						}
 						_ = tw.Flush()
+						for _, x := range r.Services {
+							for _, d := range x.Domains {
+								fmt.Printf("\n%s -> %s", d, x.Service)
+							}
+						}
+						if r.Proxy {
+							fmt.Printf("\n\nHTTPS proxy: running")
+						}
 						fmt.Printf("\n%d snapshot(s)\n", r.Snapshots)
 						return nil
 					})

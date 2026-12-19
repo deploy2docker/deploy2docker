@@ -33,11 +33,12 @@ const (
 	Restart         Kind = "restart"
 	Rollback        Kind = "rollback"
 	RestoreSnapshot Kind = "restore_snapshot"
+	SetupProxy      Kind = "setup_proxy"
 )
 
 // AllKinds lists every action kind, for validation and docs.
 var AllKinds = []Kind{CreateNetwork, CreateVolume, AddService, UpdateImage, ChangeEnv, ChangeConfig,
-	RemoveService, RemoveVolume, RunCommand, Restart, Rollback, RestoreSnapshot}
+	RemoveService, RemoveVolume, RunCommand, Restart, Rollback, RestoreSnapshot, SetupProxy}
 
 // Action is one step of a plan.
 type Action struct {
@@ -78,6 +79,8 @@ type State struct {
 	Services map[string]engine.Observed
 	Volumes  []string
 	Networks []string
+	// Proxy is true when the shared Caddy proxy is running on the server.
+	Proxy bool
 }
 
 // Hash fingerprints the state so apply can detect drift since planning.
@@ -98,6 +101,7 @@ func (s State) Hash() string {
 	for _, n := range s.Networks {
 		fmt.Fprintf(h, "net %s\n", n)
 	}
+	fmt.Fprintf(h, "proxy %t\n", s.Proxy)
 	return hex.EncodeToString(h.Sum(nil))
 }
 
@@ -112,6 +116,15 @@ type Options struct {
 func Compute(p *compose.Project, st State, host string, o Options) *Plan {
 	pl := &Plan{Project: p.Name, Host: host, StateHash: st.Hash(), Warnings: append([]string(nil), p.Warnings...)}
 
+	if !st.Proxy {
+		for _, s := range p.Services {
+			if len(s.Domains) > 0 {
+				pl.Actions = append(pl.Actions, Action{Kind: SetupProxy, Target: spec.ProxyContainer,
+					Summary: "set up the shared HTTPS proxy (Caddy) on ports 80 and 443"})
+				break
+			}
+		}
+	}
 	haveNet := toSet(st.Networks)
 	for _, n := range neededNetworks(p) {
 		if !haveNet[n] {

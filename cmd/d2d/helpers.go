@@ -19,7 +19,7 @@ func openStoreOnly(c *cli.Context) (*store.Store, error) {
 const examplePolicy = `# d2d-policy.yaml: what an agent may do on its own.
 # Actions: create_network, create_volume, add_service, update_image,
 # change_env, change_config, remove_service, remove_volume, run_command,
-# restart, rollback, restore_snapshot. Unlisted actions need approval.
+# restart, rollback, restore_snapshot, setup_proxy. Unlisted actions need approval.
 
 hosts:
   prod:
@@ -39,6 +39,7 @@ needs_approval:  # a person runs: d2d approve PLAN_ID
   - remove_service
   - run_command
   - restore_snapshot
+  - setup_proxy
 
 deny:            # refused; only a person at a terminal can override
   - remove_volume
@@ -46,6 +47,9 @@ deny:            # refused; only a person at a terminal can override
 snapshot_before:
   volumes: ["*"]   # or a list of compose volume names, e.g. [pgdata]
   on: [change_config, remove_service, run_command, restore_snapshot]
+
+# proxy:            # used when a service sets x-d2d.domain
+#   email: you@example.com   # Let's Encrypt expiry notices
 `
 
 func writeExamplePolicy(dir, ssh string) error {

@@ -194,6 +194,9 @@ func (s *Session) State(ctx context.Context) (plan.State, error) {
 	if st.Networks, err = s.Engine.Networks(ctx, s.Project.Name); err != nil {
 		return st, err
 	}
+	if st.Proxy, err = s.Engine.ProxyRunning(ctx); err != nil {
+		return st, err
+	}
 	return st, nil
 }
 
@@ -541,6 +544,8 @@ func snapNames(sn []engine.Snapshot) string {
 func (s *Session) run(ctx context.Context, a plan.Action, st plan.State) (string, error) {
 	p := s.Project.Name
 	switch a.Kind {
+	case plan.SetupProxy:
+		return "", s.Engine.SetupProxy(ctx, s.Policy.Proxy.Image, s.Policy.Proxy.Email)
 	case plan.CreateNetwork:
 		return "", s.Engine.CreateNetwork(ctx, p, a.Target)
 	case plan.CreateVolume:
@@ -584,12 +589,13 @@ func (s *Session) run(ctx context.Context, a plan.Action, st plan.State) (string
 
 // ServiceStatus is one row of Status.
 type ServiceStatus struct {
-	Service     string `json:"service"`
-	Image       string `json:"image"`
-	State       string `json:"state"`
-	Status      string `json:"status"`
-	InSync      bool   `json:"in_sync"`
-	CanRollback bool   `json:"can_rollback"`
+	Service     string   `json:"service"`
+	Domains     []string `json:"domains,omitempty"`
+	Image       string   `json:"image"`
+	State       string   `json:"state"`
+	Status      string   `json:"status"`
+	InSync      bool     `json:"in_sync"`
+	CanRollback bool     `json:"can_rollback"`
 }
 
 // StatusReport summarizes the project on the server.
@@ -599,6 +605,7 @@ type StatusReport struct {
 	Policy    string          `json:"policy"`
 	Services  []ServiceStatus `json:"services"`
 	Missing   []string        `json:"missing,omitempty"` // in compose, not on server
+	Proxy     bool            `json:"proxy"`
 	Snapshots int             `json:"snapshots"`
 }
 
@@ -625,7 +632,7 @@ func (s *Session) Status(ctx context.Context) (*StatusReport, error) {
 		o := st.Services[n]
 		d, inCompose := desired[n]
 		r.Services = append(r.Services, ServiceStatus{
-			Service: n, Image: o.Spec.Image, State: o.State, Status: o.Status,
+			Service: n, Domains: o.Spec.Domains, Image: o.Spec.Image, State: o.State, Status: o.Status,
 			InSync: inCompose && d.Hash() == o.SpecHash, CanRollback: o.Previous != nil,
 		})
 	}
@@ -634,6 +641,7 @@ func (s *Session) Status(ctx context.Context) (*StatusReport, error) {
 		return nil, err
 	}
 	r.Snapshots = len(snaps)
+	r.Proxy = st.Proxy
 	return r, nil
 }
 

@@ -16,6 +16,7 @@ needs_approval:
   - remove_service
   - run_command
   - restore_snapshot
+  - setup_proxy
 
 deny:
   - remove_volume
@@ -23,3 +24,6 @@ deny:
 snapshot_before:
   volumes: [pgdata]
   on: [change_config, remove_service, run_command, restore_snapshot]
+
+proxy:
+  email: ops@example.com
