@@ -4,6 +4,10 @@
 
 `d2d` is a single Go binary that deploys a `compose.yaml` to any Docker host over plain SSH. Nothing is installed on the server except Docker. It also runs as an MCP server, so Claude Code, Cursor and other agents can deploy, roll back and read logs directly.
 
+![d2d applies an image bump on its own, refuses to drop a database volume, and rolls back in one command](docs/demo.gif)
+
+New here? The [quickstart](docs/quickstart.md) goes from a compose file to HTTPS on a VPS, deployed by Claude Code, in about ten minutes.
+
 What makes it different is the safety model. Every change goes through the same steps:
 
 1. **Plan.** A diff of containers, volumes, networks and environment, saved under an ID. Environment values are never shown, only which keys changed.
