@@ -56,6 +56,15 @@ type ProxyConfig struct {
 	Image string `yaml:"image"`
 }
 
+// MCPConfig configures the MCP server.
+type MCPConfig struct {
+	// ApproveInClient lets a person approve a needs_approval plan from inside
+	// the MCP client (an elicitation form in Claude Code and other clients
+	// that support it) instead of running d2d approve in a terminal. Off by
+	// default. Denied plans can never be approved this way.
+	ApproveInClient bool `yaml:"approve_in_client"`
+}
+
 // SnapshotRule says which volumes to snapshot before which actions.
 type SnapshotRule struct {
 	Volumes []string    `yaml:"volumes"`
@@ -85,6 +94,7 @@ type Policy struct {
 	Deny           []plan.Kind     `yaml:"deny"`
 	SnapshotBefore SnapshotRule    `yaml:"snapshot_before"`
 	Proxy          ProxyConfig     `yaml:"proxy"`
+	MCP            MCPConfig       `yaml:"mcp"`
 
 	// Source is the file the policy was loaded from, or "built-in default".
 	Source string `yaml:"-"`

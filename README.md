@@ -71,6 +71,15 @@ Any MCP client that runs stdio servers can use the same command. The server expo
 
 A typical agent session: `status`, `plan`, show the plan to the user, `apply`. If `apply` answers that a human must approve, the user runs `d2d approve <id>` in their terminal and the agent calls `apply` again.
 
+### Approve inside Claude Code (opt-in)
+
+With `mcp: {approve_in_client: true}` in the policy, a plan that needs approval is put in front of the person inside the client instead: when the agent calls `apply`, Claude Code (or any client with MCP elicitation) shows a form with the plan's steps, the snapshots it will take and the images it will upload, and asks the person to type the first 6 characters of the plan ID. Decline, cancel or a wrong code and nothing runs. The approval is recorded in the audit log as `via: mcp-client`.
+
+- The form goes to the person, not the model. d2d still has no approve tool.
+- Denied plans are never offered; only a person at a terminal can override a deny.
+- It works with clients on MCP 2026-07-28 (multi round-trip input requests) and older versions (`elicitation/create`). Clients without elicitation get the `d2d approve` instructions as before.
+- It is off by default because it trusts the MCP client to show the form to a person. Leave it off when the client is an unattended harness that could answer on its own.
+
 ## Commands
 
 | Command | Purpose |
@@ -118,6 +127,9 @@ snapshot_before:
   volumes: [pgdata]        # compose volume names, or ["*"] for all
   on: [change_config, remove_service, run_command, restore_snapshot]
   keep: 10                 # snapshots kept per volume (0 keeps all)
+
+mcp:
+  approve_in_client: false # true: approve needs_approval plans in Claude Code's own UI
 
 proxy:                     # used when a service sets x-d2d.domain
   email: ops@example.com   # Let's Encrypt expiry notices (optional)
@@ -168,7 +180,7 @@ Rejected with an error, because ignoring them would change behaviour: `build` (b
 
 - Uploads send the whole image, not only missing layers. For very large images, [`docker pussh`](https://github.com/psviderski/unregistry) or a registry is faster.
 - Snapshots are crash-consistent copies on the same disk. They protect against an agent's mistake, not against losing the server. Keep real backups.
-- The guarantees hold for an agent that reaches the server only through `d2d mcp`. An agent that also has a shell with your SSH key, or write access to `.d2d/`, can bypass any tool. `d2d approve` refuses to run without a terminal, which stops scripted approvals, but it is not a sandbox.
+- The guarantees hold for an agent that reaches the server only through `d2d mcp`. An agent that also has a shell with your SSH key, or write access to `.d2d/`, can bypass any tool. `d2d approve` refuses to run without a terminal, which stops scripted approvals, but it is not a sandbox. With `approve_in_client`, the MCP client is trusted to show the approval form to a person.
 - `.d2d/plans` holds full plans including environment values (mode 0600, and `.d2d/` is git-ignored). Audit entries and everything shown to agents are redacted.
 - One host per command, no rolling deploys across several servers yet, and a short gap while the old container stops and the new one starts for services that publish host ports (proxied services overlap instead).
 - When caddy-docker-proxy reloads its config, a rare request can be refused (about 1 in a few thousand during a reload in our tests).
@@ -177,7 +189,7 @@ Rejected with an error, because ignoring them would change behaviour: `build` (b
 
 ```sh
 go test ./...                                   # unit tests
-D2D_E2E=1 go test ./internal/... -run 'TestAgentFlow|TestShipFromLaptop' -v   # end-to-end against local Docker
+D2D_E2E=1 go test ./internal/... -run 'TestAgentFlow|TestApproveInClient|TestShipFromLaptop' -v   # end-to-end against local Docker
 # add D2D_E2E_REMOTE=tcp://localhost:2375 (a second daemon) to also test image upload
 D2D_E2E=1 D2D_E2E_PROXY=1 go test ./internal/deploy -run TestProxyZeroDowntime -v  # needs ports 80 and 443
 ```

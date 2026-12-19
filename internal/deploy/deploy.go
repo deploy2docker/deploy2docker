@@ -396,16 +396,74 @@ func pick(st plan.State, services []string) ([]string, error) {
 // Approve records a human approval. The CLI only calls this after an
 // interactive confirmation; the MCP server never does.
 func (s *Session) Approve(planID string, allowDenied bool) (*plan.Plan, error) {
+	return s.approve(planID, allowDenied, "terminal")
+}
+
+func (s *Session) approve(planID string, allowDenied bool, via string) (*plan.Plan, error) {
 	pl, err := s.Store.LoadPlan(planID)
 	if err != nil {
 		return nil, err
 	}
-	a := store.Approval{PlanID: pl.ID, ApprovedBy: s.user, At: time.Now().UTC(), AllowDeny: allowDenied}
+	a := store.Approval{PlanID: pl.ID, ApprovedBy: s.user, At: time.Now().UTC(), AllowDeny: allowDenied, Via: via}
 	if err := s.Store.Approve(a); err != nil {
 		return nil, err
 	}
-	s.audit(pl.ID, "approve", map[string]any{"allow_denied": allowDenied}, nil)
+	s.audit(pl.ID, "approve", map[string]any{"allow_denied": allowDenied, "via": via}, nil)
 	return pl, nil
+}
+
+// PendingApproval returns the plan and its verdict when the plan could be
+// applied now except that it needs a person's approval: it is for this
+// project and host, not applied yet, the server has not drifted, the policy
+// says needs_approval (never deny), and no approval exists. Otherwise it
+// returns nil, and Apply reports the real reason.
+func (s *Session) PendingApproval(ctx context.Context, planID string) (*plan.Plan, *policy.Verdict, error) {
+	pl, err := s.Store.LoadPlan(planID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if pl.Project != s.Project.Name || pl.Host != s.Host || s.Store.Applied(pl.ID) {
+		return nil, nil, nil
+	}
+	st, err := s.State(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	if st.Hash() != pl.StateHash {
+		return nil, nil, nil
+	}
+	v := s.Policy.Evaluate(pl, st)
+	if v.Decision != policy.NeedsApproval {
+		return nil, nil, nil
+	}
+	if appr, err := s.Store.Approval(pl.ID); err != nil || appr != nil {
+		return nil, nil, err
+	}
+	return pl, &v, nil
+}
+
+// ApproveInClient records an approval a person gave in the MCP client. It
+// re-checks that the plan still only needs approval, so it can never
+// approve a denied plan.
+func (s *Session) ApproveInClient(ctx context.Context, planID string) error {
+	if !s.Policy.MCP.ApproveInClient {
+		return errors.New("approval in the MCP client is turned off in the policy (mcp.approve_in_client)")
+	}
+	pl, _, err := s.PendingApproval(ctx, planID)
+	if err != nil {
+		return err
+	}
+	if pl == nil {
+		return fmt.Errorf("plan %s does not need an approval that can be given here", planID)
+	}
+	_, err = s.approve(pl.ID, false, "mcp-client")
+	return err
+}
+
+// RecordApprovalDeclined writes an audit entry for an approval request the
+// person declined or answered wrongly.
+func (s *Session) RecordApprovalDeclined(planID, why string) {
+	s.audit(planID, "approval_declined", map[string]any{"via": "mcp-client", "reason": why}, nil)
 }
 
 // Result describes an apply.
@@ -529,6 +587,9 @@ func (s *Session) Apply(ctx context.Context, planID string) (*Result, error) {
 func approver(a *store.Approval) string {
 	if a == nil {
 		return ""
+	}
+	if a.Via != "" {
+		return a.ApprovedBy + " via " + a.Via
 	}
 	return a.ApprovedBy
 }

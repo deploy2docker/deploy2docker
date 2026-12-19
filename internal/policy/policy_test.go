@@ -123,3 +123,16 @@ func TestKeep(t *testing.T) {
 		t.Error("negative keep must be rejected")
 	}
 }
+
+func TestApproveInClientIsOptIn(t *testing.T) {
+	if Default().MCP.ApproveInClient {
+		t.Fatal("approve_in_client must be off by default")
+	}
+	p, err := Parse([]byte("mcp:\n  approve_in_client: true\n"))
+	if err != nil || !p.MCP.ApproveInClient {
+		t.Fatalf("parse: %v %+v", err, p)
+	}
+	if _, err := Parse([]byte("mcp:\n  approve_anything: true\n")); err == nil {
+		t.Fatal("unknown mcp key accepted")
+	}
+}

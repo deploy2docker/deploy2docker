@@ -23,7 +23,8 @@ import (
 const Instructions = `deploy2docker deploys this project's compose file to a Docker server over SSH.
 Workflow: call status, then plan, show the user the plan, then apply it by plan_id.
 apply refuses when the server changed since the plan (plan again), when the plan needs a human
-(tell the user to run the printed "d2d approve" command themselves, then call apply again),
+(the plan's "next" field says how: either the user is asked to approve inside this client when you call apply,
+or they run the printed "d2d approve" command themselves; never approve on their behalf),
 or when the policy denies an action (do not try to work around it).
 Snapshots of data volumes are taken automatically before risky steps; rollback undoes the last deploy of a service.`
 
@@ -67,7 +68,8 @@ func New(cfg deploy.Config, version string) *mcp.Server {
 	mcp.AddTool(s, &mcp.Tool{
 		Name: "apply",
 		Description: "Apply a plan by id. Refused if the server changed since planning, if any action needs a human " +
-			"approval that has not been given, or if the policy denies any action. Takes the configured snapshots first.",
+			"approval that has not been given, or if the policy denies any action. Takes the configured snapshots first. If the policy allows approval in the " +
+			"client, the user is asked to approve a plan that needs it before it runs.",
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: boolPtr(true), OpenWorldHint: boolPtr(false)},
 	}, h.apply)
 	mcp.AddTool(s, &mcp.Tool{
@@ -152,7 +154,7 @@ type planOut struct {
 	Verdict  policy.Verdict `json:"verdict"`
 }
 
-func next(p *deploy.Planned) string {
+func next(p *deploy.Planned, inClient bool) string {
 	if p.Plan.Empty() {
 		return "Nothing to do."
 	}
@@ -160,17 +162,20 @@ func next(p *deploy.Planned) string {
 	case policy.Auto:
 		return fmt.Sprintf("Show the plan to the user, then call apply with plan_id %s.", p.Plan.ID)
 	case policy.NeedsApproval:
+		if inClient {
+			return fmt.Sprintf("This plan needs a human. Show it to the user, then call apply with plan_id %s: the user will be asked to approve it in this client.", p.Plan.ID)
+		}
 		return fmt.Sprintf("This plan needs a human. Ask the user to review it and run `d2d approve %s` in their terminal, then call apply with plan_id %s.", p.Plan.ID, p.Plan.ID)
 	default:
 		return "The policy denies part of this plan. Do not apply it or try to work around it; explain the denied actions to the user."
 	}
 }
 
-func toPlanOut(p *deploy.Planned) planOut {
-	return planOut{PlanID: p.Plan.ID, Empty: p.Plan.Empty(), Decision: p.Verdict.Decision.String(), Next: next(p), Plan: p.Plan.Redacted(), Verdict: p.Verdict}
+func toPlanOut(p *deploy.Planned, inClient bool) planOut {
+	return planOut{PlanID: p.Plan.ID, Empty: p.Plan.Empty(), Decision: p.Verdict.Decision.String(), Next: next(p, inClient), Plan: p.Plan.Redacted(), Verdict: p.Verdict}
 }
 
-func (h *handlers) plan(ctx context.Context, _ *mcp.CallToolRequest, in planIn) (*mcp.CallToolResult, any, error) {
+func (h *handlers) plan(ctx context.Context, req *mcp.CallToolRequest, in planIn) (*mcp.CallToolResult, any, error) {
 	s, err := h.open(ctx)
 	if err != nil {
 		return nil, nil, err
@@ -195,14 +200,14 @@ func (h *handlers) plan(ctx context.Context, _ *mcp.CallToolRequest, in planIn) 
 	if p.Plan.Empty() {
 		p.Plan.ID = ""
 	}
-	return nil, toPlanOut(p), nil
+	return nil, toPlanOut(p, canAskInClient(req, s)), nil
 }
 
 type applyIn struct {
 	PlanID string `json:"plan_id" jsonschema:"id returned by plan"`
 }
 
-func (h *handlers) apply(ctx context.Context, _ *mcp.CallToolRequest, in applyIn) (*mcp.CallToolResult, any, error) {
+func (h *handlers) apply(ctx context.Context, req *mcp.CallToolRequest, in applyIn) (*mcp.CallToolResult, any, error) {
 	if in.PlanID == "" {
 		return nil, nil, errors.New("plan_id is required")
 	}
@@ -211,6 +216,9 @@ func (h *handlers) apply(ctx context.Context, _ *mcp.CallToolRequest, in applyIn
 		return nil, nil, err
 	}
 	defer s.Close()
+	if ask, err := askInClient(ctx, req, s, in.PlanID); err != nil || ask != nil {
+		return ask, nil, err
+	}
 	res, err := s.Apply(ctx, in.PlanID)
 	if err != nil {
 		return nil, nil, err
@@ -227,7 +235,7 @@ type rollbackOut struct {
 	Result *deploy.Result `json:"result,omitempty"`
 }
 
-func (h *handlers) rollback(ctx context.Context, _ *mcp.CallToolRequest, in rollbackIn) (*mcp.CallToolResult, any, error) {
+func (h *handlers) rollback(ctx context.Context, req *mcp.CallToolRequest, in rollbackIn) (*mcp.CallToolResult, any, error) {
 	s, err := h.open(ctx)
 	if err != nil {
 		return nil, nil, err
@@ -237,8 +245,16 @@ func (h *handlers) rollback(ctx context.Context, _ *mcp.CallToolRequest, in roll
 	if err != nil {
 		return nil, nil, err
 	}
-	out := rollbackOut{Plan: toPlanOut(p)}
-	if p.Verdict.Decision != policy.Auto {
+	inClient := canAskInClient(req, s)
+	out := rollbackOut{Plan: toPlanOut(p, inClient)}
+	switch {
+	case p.Plan.Empty():
+		return nil, out, nil
+	case p.Verdict.Decision == policy.NeedsApproval && inClient:
+		if ask, err := askInClient(ctx, req, s, p.Plan.ID); err != nil || ask != nil {
+			return ask, nil, err
+		}
+	case p.Verdict.Decision != policy.Auto:
 		return nil, out, nil
 	}
 	res, err := s.Apply(ctx, p.Plan.ID)

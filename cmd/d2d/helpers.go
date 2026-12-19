@@ -48,6 +48,9 @@ snapshot_before:
   volumes: ["*"]   # or a list of compose volume names, e.g. [pgdata]
   on: [change_config, remove_service, run_command, restore_snapshot]
 
+# mcp:
+#   approve_in_client: true  # approve plans in Claude Code's own UI instead of a terminal
+
 # proxy:            # used when a service sets x-d2d.domain
 #   email: you@example.com   # Let's Encrypt expiry notices
 `
