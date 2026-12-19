@@ -606,7 +606,7 @@ func (s *Session) run(ctx context.Context, a plan.Action, st plan.State) (string
 	p := s.Project.Name
 	switch a.Kind {
 	case plan.SetupProxy:
-		return "", s.Engine.SetupProxy(ctx, s.Policy.Proxy.Image, s.Policy.Proxy.Email)
+		return "", s.Engine.SetupProxy(ctx, engine.ProxyOptions{Image: s.Policy.Proxy.Image, Email: s.Policy.Proxy.Email, HTTPPort: s.Policy.Proxy.HTTPPort, HTTPSPort: s.Policy.Proxy.HTTPSPort})
 	case plan.CreateNetwork:
 		return "", s.Engine.CreateNetwork(ctx, p, a.Target)
 	case plan.CreateVolume:

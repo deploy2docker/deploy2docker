@@ -212,11 +212,11 @@ func cleanupProject(host, project string) {
 }
 
 // TestProxyZeroDowntime serves a service through the shared Caddy proxy and
-// replaces it twice while requests keep flowing. Needs ports 80 and 443
-// free on the local Docker host: set D2D_E2E=1 and D2D_E2E_PROXY=1.
+// replaces it twice while requests keep flowing. Publishes the proxy on
+// ports 28080 and 28443 of the local Docker host: set D2D_E2E=1 and D2D_E2E_PROXY=1.
 func TestProxyZeroDowntime(t *testing.T) {
 	if os.Getenv("D2D_E2E") == "" || os.Getenv("D2D_E2E_PROXY") == "" {
-		t.Skip("set D2D_E2E=1 and D2D_E2E_PROXY=1 (uses ports 80 and 443)")
+		t.Skip("set D2D_E2E=1 and D2D_E2E_PROXY=1 (uses ports 28080 and 28443)")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
 	defer cancel()
@@ -240,7 +240,7 @@ services:
 			t.Fatal(err)
 		}
 	}
-	pol := "auto: [setup_proxy, create_network, add_service, update_image]\n"
+	pol := "auto: [setup_proxy, create_network, add_service, update_image]\nproxy: {http_port: 28080, https_port: 28443}\n"
 	if err := os.WriteFile(filepath.Join(dir, "d2d-policy.yaml"), []byte(pol), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -267,7 +267,7 @@ services:
 		}
 	}
 	get := func() error {
-		req, _ := http.NewRequestWithContext(ctx, "GET", "http://127.0.0.1/", nil)
+		req, _ := http.NewRequestWithContext(ctx, "GET", "http://127.0.0.1:28080/", nil)
 		req.Host = host
 		resp, err := (&http.Client{Timeout: 3 * time.Second}).Do(req)
 		if err != nil {

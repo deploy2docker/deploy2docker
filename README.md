@@ -134,6 +134,8 @@ mcp:
 proxy:                     # used when a service sets x-d2d.domain
   email: ops@example.com   # Let's Encrypt expiry notices (optional)
   # image: lucaslorentz/caddy-docker-proxy:2.13-alpine
+  # http_port: 80          # host ports, when a load balancer forwards to other ports
+  # https_port: 443
 ```
 
 Rules:
@@ -142,7 +144,7 @@ Rules:
 - A plan's decision is its strictest action. One denied action blocks the whole plan.
 - Without a policy file, the defaults above apply, with `volumes: ["*"]`.
 
-Action kinds: `create_network`, `create_volume`, `add_service`, `update_image` (only the image changed, or a local image was rebuilt), `change_env` (only environment changed), `change_config` (anything else), `remove_service`, `remove_volume`, `run_command`, `restart`, `rollback`, `restore_snapshot`, `setup_proxy` (start the shared HTTPS proxy on ports 80 and 443).
+Action kinds: `create_network`, `create_volume`, `add_service`, `update_image` (only the image changed, or a local image was rebuilt), `change_env` (only environment changed), `change_config` (anything else), `remove_service`, `remove_volume`, `run_command`, `restart`, `rollback`, `restore_snapshot`, `setup_proxy` (start the shared HTTPS proxy, on ports 80 and 443 unless the policy says otherwise; the ports apply when the proxy is created).
 
 ## How it works
 
@@ -191,7 +193,7 @@ Rejected with an error, because ignoring them would change behaviour: `build` (b
 go test ./...                                   # unit tests
 D2D_E2E=1 go test ./internal/... -run 'TestAgentFlow|TestApproveInClient|TestShipFromLaptop' -v   # end-to-end against local Docker
 # add D2D_E2E_REMOTE=tcp://localhost:2375 (a second daemon) to also test image upload
-D2D_E2E=1 D2D_E2E_PROXY=1 go test ./internal/deploy -run TestProxyZeroDowntime -v  # needs ports 80 and 443
+D2D_E2E=1 D2D_E2E_PROXY=1 go test ./internal/deploy -run TestProxyZeroDowntime -v  # uses ports 28080 and 28443
 ```
 
 ## License

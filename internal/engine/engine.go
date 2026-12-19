@@ -1006,11 +1006,25 @@ func (e *Engine) ProxyRunning(ctx context.Context) (bool, error) {
 	return info.State != nil && info.State.Running, nil
 }
 
+// ProxyOptions configures the shared proxy.
+type ProxyOptions struct {
+	Image, Email        string
+	HTTPPort, HTTPSPort int // host ports; 0 means 80 and 443
+}
+
 // SetupProxy creates (or starts) the shared Caddy proxy: caddy-docker-proxy
 // on ports 80 and 443, watching containers on the d2d-proxy network.
-func (e *Engine) SetupProxy(ctx context.Context, img, email string) error {
+func (e *Engine) SetupProxy(ctx context.Context, o ProxyOptions) error {
+	img, email := o.Image, o.Email
 	if img == "" {
 		img = spec.DefaultProxyImage
+	}
+	httpPort, httpsPort := "80", "443"
+	if o.HTTPPort > 0 {
+		httpPort = strconv.Itoa(o.HTTPPort)
+	}
+	if o.HTTPSPort > 0 {
+		httpsPort = strconv.Itoa(o.HTTPSPort)
 	}
 	if _, err := e.cli.NetworkInspect(ctx, spec.ProxyNetwork, network.InspectOptions{}); err != nil {
 		if _, err := e.cli.NetworkCreate(ctx, spec.ProxyNetwork, network.CreateOptions{Driver: "bridge", Labels: map[string]string{spec.LabelProxy: "true"}}); err != nil {
@@ -1036,9 +1050,9 @@ func (e *Engine) SetupProxy(ctx context.Context, img, email string) error {
 		labels["caddy.email"] = email
 	}
 	ports := nat.PortMap{
-		"80/tcp":  {{HostPort: "80"}},
-		"443/tcp": {{HostPort: "443"}},
-		"443/udp": {{HostPort: "443"}},
+		"80/tcp":  {{HostPort: httpPort}},
+		"443/tcp": {{HostPort: httpsPort}},
+		"443/udp": {{HostPort: httpsPort}},
 	}
 	resp, err := e.cli.ContainerCreate(ctx, &container.Config{
 		Image:        img,
@@ -1057,7 +1071,7 @@ func (e *Engine) SetupProxy(ctx context.Context, img, email string) error {
 		return fmt.Errorf("create proxy: %w", err)
 	}
 	if err := e.cli.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
-		return fmt.Errorf("start proxy (are ports 80 and 443 free?): %w", err)
+		return fmt.Errorf("start proxy (are ports %s and %s free?): %w", httpPort, httpsPort, err)
 	}
 	return nil
 }
