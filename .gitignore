@@ -14,9 +14,9 @@
 # Dependency directories (remove the comment below to include it)
 # vendor/
 
-deploy2docker.json
 dist/
+.d2d/
+/d2d
 
 .idea
 .DS_Store
-deploy2docker.yaml
