@@ -3,6 +3,7 @@ package deploy
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -273,6 +274,10 @@ services:
 		if err != nil {
 			return err
 		}
+		// read the body so the connection is reused, as a browser would;
+		// otherwise every request opens a new one and the test runs out
+		// of local ports
+		_, _ = io.Copy(io.Discard, resp.Body)
 		resp.Body.Close()
 		if resp.StatusCode != 200 {
 			return fmt.Errorf("status %d", resp.StatusCode)
@@ -320,9 +325,9 @@ services:
 	close(stop)
 	r := <-done
 	t.Logf("%d requests succeeded during two releases, %d failed: %v", r.ok, len(r.errs), r.errs)
-	// caddy-docker-proxy reloads Caddy on every container change, which can
-	// very rarely refuse a single connection; anything more is a d2d bug.
-	if len(r.errs) > 2 || r.ok < 100 {
+	if len(r.errs) > 0 || r.ok < 100 {
+		out, _ := exec.Command("docker", "logs", "--tail", "40", "d2d-proxy").CombinedOutput()
+		t.Logf("proxy log:\n%s", out)
 		t.Fatalf("too many failed requests during the releases")
 	}
 }
